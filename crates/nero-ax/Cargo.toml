@@ -1,0 +1,14 @@
+[package]
+name = "nero-ax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nero-core.workspace = true
+nero-dom.workspace = true
+nero-layout.workspace = true
+nero-style.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true

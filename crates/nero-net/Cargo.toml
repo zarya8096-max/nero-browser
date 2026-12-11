@@ -1,0 +1,19 @@
+[package]
+name = "nero-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+nero-core.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+tokio.workspace = true
+url.workspace = true
+webpki-roots.workspace = true

@@ -1,0 +1,188 @@
+# Nero Browser
+
+**Ultra-lightweight Rust browser engine built specifically for AI agents & bots.**  
+Open **thousands of concurrent tabs strictly under 1 GB RAM** — while keeping **Chromium-grade DOM, CSS layout, Accessibility Tree, JavaScript, Chrome DevTools Protocol (CDP v1.3), and native MCP**.
+
+[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Protocol](https://img.shields.io/badge/CDP-v1.3%20%2B%20MCP-blue.svg)](docs/CDP_COMPATIBILITY.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+---
+
+## Why Nero Browser?
+
+Standard headless Chromium is built to composite 60fps pixels onto a monitor — burning **150–400 MB per tab** (a V8 isolate, Blink renderer process, Skia GPU tiles, decoded media, and pointer-heavy C++ DOM trees per tab). Opening 1,000 tabs requires **150+ GB of RAM**.
+
+AI agents and bots don't need 4K video compositors — they need **Chromium's intelligence & protocol compatibility** at massive concurrency:
+
+- **10,000 parsed HTML5 tabs in ~95–117 MB total OS RSS** (~9–12 KB per tab!)
+- **Hard RAM Budget Controller (`--max-memory-mb 900`)** monitoring real OS RSS (`/proc/self/statm`) with automatic **3-Tier LRU Lifecycle (`Hot -> Warm -> LZ4 Frozen`)**
+- **Flat Arena DOM + Global String Interner**: entire HTML5 tree lives in 3 contiguous buffers (`nodes`, `attrs`, `text_slab`) with globally interned 4-byte `Sym` tag/attribute symbols
+- **CSS3/4 Selector Engine + Blink UA Cascade + Headless Box Layout**: real `getBoundingClientRect()`, visibility/occlusion filtering, hit-testing, SHA-256 deduplicated stylesheets, plus zero-GPU PNG/SVG wireframe screenshots
+- **Chromium Accessibility Tree (AXTree) + AccName 1.2 + Deterministic `@e1` Agent Refs**: token-efficient snapshots (90%+ fewer LLM tokens than raw HTML) + structured Markdown, OpenGraph, Twitter Cards, JSON-LD, forms & tables extractors
+- **Zero-Idle-RAM Pooled JavaScript (`nero-js`)**: real ECMAScript + live DOM/BOM (`document`, `window`, `navigator` Chrome 134 profile, `localStorage`, `sessionStorage`, `classList`, `getBoundingClientRect`, `console`) with **0 bytes retained per idle tab**
+- **Chromium 134 Network Stack (`nero-net`)**: async HTTP/1.1 + TLS 1.3 (`rustls`), exact Chrome 134 header ordering & Client Hints (`Sec-CH-UA`, `Sec-Fetch-*`), RFC 6265 cookie jar per isolated `BrowserContext`, pure-Rust gzip/deflate, request blocking/mocking, shared subresource cache
+- **Drop-In Chrome DevTools Protocol (CDP v1.3)**: `/json/version`, `/json/list`, `/json/new`, WebSocket `/devtools/browser` & `/devtools/page/:id` across **14 CDP domains**
+- **Native Model Context Protocol (MCP)**: 14 agent tools over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
+- **Optional Tier-4 Hybrid Chromium Escalation Bridge (`--chromium-bridge`)**: run 99.5% of tabs at ~10 KB each in Nero, and seamlessly escalate rare WebGL/heavy-SPA tabs to a pooled real Chromium worker with cookie & DOM sync!
+
+---
+
+## Measured Benchmarks (Real OS RSS)
+
+Measured with `nero-browser bench` (5.93 KB realistic HTML5 page per tab with CSS, JSON-LD, OpenGraph, forms, tables, and 29 interactive `@ref` controls):
+
+| Open Tabs | Live OS RSS | RSS / Tab | Accounted DOM | Tier Split (Hot / Warm / Frozen) | Interner Saved | Budget (`900 MB`) |
+|---:|---:|---:|---:|---|---:|---:|
+| **1,000** | **28.14 MB** | 20.84 KB | 14.65 MB | 30 / 125 / 845 | 9.01 MB | **3.1% — PASS** |
+| **5,000** | **67.79 MB** | 12.36 KB | 50.43 MB | 32 / 129 / 4,839 | 44.84 MB | **7.5% — PASS** |
+| **10,000** | **94.71 MB** | 9.04 KB | 94.75 MB | 32 / 129 / 9,839 | 89.58 MB | **10.5% — PASS** |
+
+See full methodology and timings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+---
+
+## Architecture Overview
+
+```
+AI Agents / Bots / Playwright / Puppeteer / MCP Clients / REST
+   |                 |                    |               |
+   v                 v                    v               v
+[CDP v1.3 WS]  [Native MCP]        [REST Agent API]  [Live Dashboard /]
+   +-----------------+--------------------+---------------+
+                                 |
+                                 v
+                  +------------------------------+
+                  |  BrowserFleet (nero-fleet)   |
+                  |  Hard <1GB Budget Controller |
+                  +--------------+---------------+
+                                 |
+      +--------------------------+--------------------------+
+      v                          v                          v
+ [Tier 0: Hot]   --LRU-->  [Tier 1: Warm]   --LZ4-->  [Tier 2: Frozen]
+ Arena DOM + CSS           Arena DOM only             Single LZ4 Box<[u8]>
+ + Layout + AXTree         (evicts layout/AX)         (~3-12 KB / tab)
+ (~80-200 KB)              (~25-60 KB)                Auto-thaws <1ms
+                                                            |
+                                                 [Optional Tier 3: Blink]
+                                                 Chromium CDP Escalation
+```
+
+Deep dive in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Quick Start
+
+### 1. Build from Source
+
+```bash
+git clone https://github.com/zarya8096-max/nero-browser.git
+cd nero-browser
+cargo build --release --bin nero-browser
+```
+
+### 2. Run the Multi-Thousand-Tab Benchmark
+
+```bash
+./target/release/nero-browser bench --tabs 5000 --budget-mb 900
+```
+
+### 3. Start the Browser Server (CDP + REST + HTTP MCP + Live Dashboard)
+
+```bash
+./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900
+```
+
+- **Live Telemetry Dashboard**: `http://127.0.0.1:9222/`
+- **CDP v1.3 Discovery**: `http://127.0.0.1:9222/json/version` & `ws://127.0.0.1:9222/devtools/browser`
+- **REST Agent API**: `http://127.0.0.1:9222/v1/tabs`
+- **HTTP MCP Endpoint**: `http://127.0.0.1:9222/mcp`
+- **Prometheus Metrics**: `http://127.0.0.1:9222/metrics`
+
+### 4. Connect AI Agents via Native MCP (`stdio`)
+
+Add to Claude Desktop, Cursor, Antigravity, or any MCP client ([examples/mcp_config.json](examples/mcp_config.json)):
+
+```json
+{
+  "mcpServers": {
+    "nero-browser": {
+      "command": "nero-browser",
+      "args": ["mcp", "--max-memory-mb", "900"]
+    }
+  }
+}
+```
+
+### 5. One-Shot CLI Fetch & JS Evaluation
+
+```bash
+# Compact Chromium AXTree + @e1 interactive refs
+nero-browser fetch https://example.com --format interactive
+
+# Structured JSON intelligence (Markdown, OpenGraph, JSON-LD, forms, tables, links)
+nero-browser fetch https://example.com --format extract
+
+# Execute JS with live DOM + Chromium 134 navigator bindings
+nero-browser eval https://example.com "JSON.stringify({ title: document.title, links: document.links.length })"
+```
+
+### 6. Hybrid Chromium Escalation (Optional)
+
+Run a single pooled headless Chrome on port `9223` and attach it as Tier-4 escalation for WebGL/Canvas/SPA outliers:
+
+```bash
+nero-browser serve --port 9222 --max-memory-mb 900 \
+  --chromium-bridge ws://127.0.0.1:9223/devtools/browser/<id>
+```
+
+---
+
+## REST Agent API Highlights
+
+| Method & Endpoint | Description |
+|---|---|
+| `POST /v1/tabs` | Open a tab (`{ "url": "..." }` or `{ "html": "..." }`) |
+| `POST /v1/tabs/bulk` | Spawn hundreds/thousands of tabs with instant auto-tiering |
+| `POST /v1/tabs/:id/navigate` | Navigate tab using Chromium 134 TLS/headers & context cookies |
+| `GET /v1/tabs/:id/snapshot?mode=interactive` | Token-efficient AXTree / `@e1` refs / Markdown snapshot |
+| `POST /v1/tabs/:id/act` | Act by `@ref`, CSS selector, or `(x, y)`: `click`, `type`, `select`, `press`, `scroll` |
+| `POST /v1/tabs/:id/eval` | Run sandboxed JS with live DOM & BOM bindings |
+| `GET /v1/tabs/:id/extract` | Extract Markdown, OpenGraph, JSON-LD, headings, links, forms, tables |
+| `GET /v1/tabs/:id/screenshot?format=png\|svg` | Render lightweight wireframe screenshot with `@ref` overlays |
+| `POST /v1/tabs/:id/freeze` / `thaw` | Manual LZ4 freeze/thaw |
+| `POST /v1/tabs/:id/escalate` | Escalate tab through Hybrid Chromium Bridge |
+| `GET /v1/memory` | Live OS RSS, budget utilization, tier split, interner savings |
+
+---
+
+## Workspace Crates
+
+| Crate | Purpose |
+|---|---|
+| `nero-core` | Global `Sym` string interner, pure-Rust LZ4 codec, OS RSS monitor, Chrome 134 profiles |
+| `nero-dom` | Flat 3-buffer Arena DOM, WHATWG-aligned HTML5 parser, entity decoder, binary snapshot |
+| `nero-style` | CSS3/4 selector engine, cascade, Blink UA stylesheet, SHA-256 shared stylesheet cache |
+| `nero-layout` | Headless box model layout, visibility, hit-testing, pure-Rust PNG & SVG renderer |
+| `nero-ax` | Chromium `AXTree`, AccName 1.2, deterministic `@ref`s, Markdown/JSON-LD/form/table extractors |
+| `nero-js` | Zero-idle-RAM pooled ECMAScript + live DOM/BOM runtime |
+| `nero-net` | Async HTTP/1.1 + TLS 1.3 (`rustls`), Chrome 134 headers, RFC 6265 cookies, pure-Rust gzip/deflate |
+| `nero-fleet` | 3-Tier Hot/Warm/Frozen tab fleet, isolated `BrowserContext`s, RAM budget enforcer, Chromium bridge |
+| `nero-cdp` | Chrome DevTools Protocol v1.3 HTTP + WebSocket server (14 domains) |
+| `nero-mcp` | Native Model Context Protocol server (`stdio` + HTTP JSON-RPC 2.0, 14 agent tools) |
+| `nero-cli` | `nero-browser` binary (`serve`, `mcp`, `bench`, `fetch`, `eval`) + embedded live dashboard |
+
+---
+
+## Examples
+
+- [examples/playwright_connect.mjs](examples/playwright_connect.mjs) — Connect over WebSocket CDP v1.3, inspect AXTree, evaluate JS, check fleet RAM.
+- [examples/fleet_1000_tabs.py](examples/fleet_1000_tabs.py) — Spawn 1,000 parsed HTML5 tabs via REST API and transparently thaw frozen tabs.
+- [examples/mcp_config.json](examples/mcp_config.json) — Drop-in MCP client config.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

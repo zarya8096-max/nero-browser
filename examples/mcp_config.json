@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nero-browser": {
+      "command": "nero-browser",
+      "args": ["mcp", "--max-memory-mb", "900"]
+    }
+  }
+}

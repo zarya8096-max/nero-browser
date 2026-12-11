@@ -1,0 +1,16 @@
+[package]
+name = "nero-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+nero-core.workspace = true
+nero-dom.workspace = true
+nero-layout.workspace = true
+nero-style.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true

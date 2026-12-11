@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nero-core",
+    "crates/nero-dom",
+    "crates/nero-style",
+    "crates/nero-layout",
+    "crates/nero-ax",
+    "crates/nero-js",
+    "crates/nero-net",
+    "crates/nero-fleet",
+    "crates/nero-cdp",
+    "crates/nero-mcp",
+    "crates/nero-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "fs"] }
+axum = { version = "0.7", features = ["ws", "json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+parking_lot = "0.12"
+bytes = "1"
+url = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+tokio-tungstenite = "0.24"
+tower-http = { version = "0.6", features = ["cors"] }
+bitflags = "2"
+memchr = "2"
+percent-encoding = "2"
+
+nero-core = { path = "crates/nero-core" }
+nero-dom = { path = "crates/nero-dom" }
+nero-style = { path = "crates/nero-style" }
+nero-layout = { path = "crates/nero-layout" }
+nero-ax = { path = "crates/nero-ax" }
+nero-js = { path = "crates/nero-js" }
+nero-net = { path = "crates/nero-net" }
+nero-fleet = { path = "crates/nero-fleet" }
+nero-cdp = { path = "crates/nero-cdp" }
+nero-mcp = { path = "crates/nero-mcp" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

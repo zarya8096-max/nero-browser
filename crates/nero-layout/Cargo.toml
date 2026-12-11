@@ -1,0 +1,11 @@
+[package]
+name = "nero-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nero-core.workspace = true
+nero-dom.workspace = true
+nero-style.workspace = true
+serde.workspace = true

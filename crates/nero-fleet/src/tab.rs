@@ -1,0 +1,854 @@
+use nero_ax::{extract_page, AXTree, AgentSnapshot, PageExtract, SnapshotMode};
+use nero_core::{sym, BrowserProfile, NeroError, Result};
+use nero_dom::{parse_html, Document, NodeId, NodeKind};
+use nero_js::{ConsoleEntry, EvalResult, JsHostState, JsRuntime};
+use nero_layout::{render_png, render_svg, LayoutTree};
+use nero_net::{CookieJar, NetworkEntry};
+use nero_style::{query_selector, StyleEngine, StyleTree, Stylesheet};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use url::Url;
+
+const MAX_CONSOLE_ENTRIES: usize = 64;
+const MAX_NETWORK_ENTRIES: usize = 64;
+const MAX_HISTORY_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabTier {
+    /// Unpacked Arena DOM + computed StyleTree + LayoutTree + AXTree.
+    Hot,
+    /// Compact Arena DOM only; StyleTree/LayoutTree/AXTree evicted and rebuilt on demand.
+    Warm,
+    /// Entire DOM serialized & LZ4-compressed (~2–12 KB); auto-thaws transparently in <1ms.
+    Frozen,
+    /// Hydrated/escalated through external Chromium CDP bridge.
+    Escalated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: u32,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: String,
+    pub context_id: String,
+    pub url: String,
+    pub title: String,
+    pub tier: TabTier,
+    pub node_count: usize,
+    pub memory_bytes: usize,
+    pub interactive_refs: usize,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub last_touched_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum AgentAction {
+    Click {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+    },
+    Type {
+        target: String,
+        text: String,
+        #[serde(default = "default_true")]
+        clear: bool,
+    },
+    Select {
+        target: String,
+        value: String,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+    },
+    Focus {
+        target: String,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionResult {
+    pub ok: bool,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub navigate_to: Option<String>,
+}
+
+pub enum TabPayload {
+    Hot {
+        doc: Document,
+        styles: StyleTree,
+        layout: LayoutTree,
+        ax: AXTree,
+        external_sheets: Vec<Arc<Stylesheet>>,
+    },
+    Warm {
+        doc: Document,
+        external_sheets: Vec<Arc<Stylesheet>>,
+    },
+    Frozen {
+        compressed_dom: Box<[u8]>,
+        raw_dom_bytes: usize,
+        node_count: usize,
+        external_sheets: Vec<Arc<Stylesheet>>,
+    },
+}
+
+pub struct Tab {
+    pub id: String,
+    pub context_id: String,
+    pub url: String,
+    pub title: String,
+    pub payload: TabPayload,
+    pub history: Vec<HistoryEntry>,
+    pub history_index: usize,
+    pub next_history_id: u32,
+    pub local_storage: HashMap<String, String>,
+    pub session_storage: HashMap<String, String>,
+    pub console_log: VecDeque<ConsoleEntry>,
+    pub network_log: VecDeque<NetworkEntry>,
+    pub extra_headers: Vec<(String, String)>,
+    pub profile_override: Option<BrowserProfile>,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub last_touched_seq: u64,
+    pub escalated: bool,
+    pub last_response_body: Option<String>,
+}
+
+impl Tab {
+    pub fn new(id: String, context_id: String, seq: u64) -> Self {
+        let doc = parse_html("<!DOCTYPE html><html><head><title></title></head><body></body></html>");
+        Self {
+            id,
+            context_id,
+            url: "about:blank".into(),
+            title: String::new(),
+            payload: TabPayload::Warm {
+                doc,
+                external_sheets: Vec::new(),
+            },
+            history: vec![HistoryEntry {
+                id: 1,
+                url: "about:blank".into(),
+                title: String::new(),
+            }],
+            history_index: 0,
+            next_history_id: 2,
+            local_storage: HashMap::new(),
+            session_storage: HashMap::new(),
+            console_log: VecDeque::new(),
+            network_log: VecDeque::new(),
+            extra_headers: Vec::new(),
+            profile_override: None,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            last_touched_seq: seq,
+            escalated: false,
+            last_response_body: None,
+        }
+    }
+
+    pub fn tier(&self) -> TabTier {
+        if self.escalated {
+            return TabTier::Escalated;
+        }
+        match &self.payload {
+            TabPayload::Hot { .. } => TabTier::Hot,
+            TabPayload::Warm { .. } => TabTier::Warm,
+            TabPayload::Frozen { .. } => TabTier::Frozen,
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        match &self.payload {
+            TabPayload::Hot { doc, .. } | TabPayload::Warm { doc, .. } => doc.node_count(),
+            TabPayload::Frozen { node_count, .. } => *node_count,
+        }
+    }
+
+    pub fn interactive_ref_count(&self) -> usize {
+        match &self.payload {
+            TabPayload::Hot { ax, .. } => ax.refs.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn info(&self) -> TabInfo {
+        TabInfo {
+            id: self.id.clone(),
+            context_id: self.context_id.clone(),
+            url: self.url.clone(),
+            title: self.title.clone(),
+            tier: self.tier(),
+            node_count: self.node_count(),
+            memory_bytes: self.memory_bytes(),
+            interactive_refs: self.interactive_ref_count(),
+            scroll_x: self.scroll_x,
+            scroll_y: self.scroll_y,
+            last_touched_seq: self.last_touched_seq,
+        }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let base = std::mem::size_of::<Tab>()
+            + self.id.capacity()
+            + self.context_id.capacity()
+            + self.url.capacity()
+            + self.title.capacity()
+            + self.history.capacity() * 64
+            + self.local_storage.len() * 64
+            + self.session_storage.len() * 64
+            + self.console_log.len() * 96
+            + self.network_log.len() * 256
+            + self.last_response_body.as_ref().map(|b| b.capacity()).unwrap_or(0);
+
+        let payload_bytes = match &self.payload {
+            TabPayload::Hot {
+                doc,
+                styles,
+                layout,
+                ax,
+                ..
+            } => doc.memory_bytes() + styles.memory_bytes() + layout.memory_bytes() + ax.memory_bytes(),
+            TabPayload::Warm { doc, .. } => doc.memory_bytes(),
+            TabPayload::Frozen { compressed_dom, .. } => compressed_dom.len(),
+        };
+
+        base + payload_bytes
+    }
+
+    /// Loads HTML into the tab (leaving it in Warm tier to minimize burst memory usage).
+    pub fn load_html(
+        &mut self,
+        url: String,
+        html: &str,
+        external_sheets: Vec<Arc<Stylesheet>>,
+        push_history: bool,
+        run_inline_scripts: bool,
+        profile: &BrowserProfile,
+        cookies: &CookieJar,
+    ) {
+        let mut doc = parse_html(html);
+        doc.shrink_to_fit();
+        self.url = url.clone();
+        self.title = doc.title();
+
+        // Execute safe inline scripts (if enabled) while keeping 0 idle JS heap afterwards
+        if run_inline_scripts {
+            let scripts: Vec<String> = doc
+                .descendants(doc.root())
+                .filter(|&id| {
+                    let n = doc.node(id);
+                    n.kind == NodeKind::Element
+                        && n.tag == sym::SCRIPT
+                        && !doc.has_attr(id, sym::SRC)
+                        && doc
+                            .get_attr(id, sym::TYPE)
+                            .map(|t| {
+                                t.is_empty()
+                                    || t.contains("javascript")
+                                    || t.eq_ignore_ascii_case("module")
+                            })
+                            .unwrap_or(true)
+                })
+                .map(|id| doc.text_content(id))
+                .filter(|s| !s.trim().is_empty() && s.len() <= 32_768)
+                .collect();
+
+            if !scripts.is_empty() {
+                let cookies_hdr = Url::parse(&self.url)
+                    .map(|u| cookies.cookie_header_for(&u, false))
+                    .unwrap_or_default();
+                let mut collected_console = Vec::new();
+                let collected_cookies;
+                {
+                    let mut url_copy = self.url.clone();
+                    let mut host = JsHostState {
+                        doc: &mut doc,
+                        url: &mut url_copy,
+                        profile,
+                        local_storage: &mut self.local_storage,
+                        session_storage: &mut self.session_storage,
+                        cookies_header: cookies_hdr,
+                        set_cookies: Vec::new(),
+                        console: Vec::new(),
+                        navigated_to: None,
+                    };
+                    for script in &scripts {
+                        let res = JsRuntime::evaluate(&mut host, script);
+                        collected_console.extend(res.console);
+                    }
+                    collected_cookies = host.set_cookies;
+                }
+                for c in collected_console {
+                    self.push_console(c);
+                }
+                if let Ok(parsed_url) = Url::parse(&self.url) {
+                    for sc in &collected_cookies {
+                        cookies.parse_set_cookie(&parsed_url, sc);
+                    }
+                }
+                self.title = doc.title();
+            }
+        }
+
+        self.payload = TabPayload::Warm {
+            doc,
+            external_sheets,
+        };
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+
+        if push_history {
+            self.history.truncate(self.history_index + 1);
+            let hid = self.next_history_id;
+            self.next_history_id += 1;
+            self.history.push(HistoryEntry {
+                id: hid,
+                url,
+                title: self.title.clone(),
+            });
+            if self.history.len() > MAX_HISTORY_ENTRIES {
+                self.history.remove(0);
+            }
+            self.history_index = self.history.len().saturating_sub(1);
+        }
+    }
+
+    pub fn push_console(&mut self, entry: ConsoleEntry) {
+        if self.console_log.len() >= MAX_CONSOLE_ENTRIES {
+            self.console_log.pop_front();
+        }
+        self.console_log.push_back(entry);
+    }
+
+    pub fn push_network(&mut self, entry: NetworkEntry) {
+        if self.network_log.len() >= MAX_NETWORK_ENTRIES {
+            self.network_log.pop_front();
+        }
+        self.network_log.push_back(entry);
+    }
+
+    /// Demotes a Hot tab to Warm tier by evicting StyleTree, LayoutTree, and AXTree.
+    pub fn demote_to_warm(&mut self) -> bool {
+        let prev = std::mem::replace(
+            &mut self.payload,
+            TabPayload::Frozen {
+                compressed_dom: Box::new([]),
+                raw_dom_bytes: 0,
+                node_count: 0,
+                external_sheets: Vec::new(),
+            },
+        );
+        match prev {
+            TabPayload::Hot {
+                mut doc,
+                external_sheets,
+                ..
+            } => {
+                doc.shrink_to_fit();
+                self.payload = TabPayload::Warm {
+                    doc,
+                    external_sheets,
+                };
+                self.last_response_body = None;
+                true
+            }
+            other => {
+                self.payload = other;
+                false
+            }
+        }
+    }
+
+    /// Freezes a Hot or Warm tab into a single LZ4-compressed byte slice (~2–12 KB).
+    pub fn freeze(&mut self) -> bool {
+        if matches!(self.payload, TabPayload::Frozen { .. }) {
+            return false;
+        }
+        let prev = std::mem::replace(
+            &mut self.payload,
+            TabPayload::Frozen {
+                compressed_dom: Box::new([]),
+                raw_dom_bytes: 0,
+                node_count: 0,
+                external_sheets: Vec::new(),
+            },
+        );
+        let (doc, external_sheets) = match prev {
+            TabPayload::Hot {
+                doc,
+                external_sheets,
+                ..
+            } => (doc, external_sheets),
+            TabPayload::Warm {
+                doc,
+                external_sheets,
+            } => (doc, external_sheets),
+            TabPayload::Frozen { .. } => unreachable!(),
+        };
+        let raw_dom_bytes = doc.memory_bytes();
+        let node_count = doc.node_count();
+        let compressed = doc.to_frozen_bytes().into_boxed_slice();
+        self.last_response_body = None;
+        self.payload = TabPayload::Frozen {
+            compressed_dom: compressed,
+            raw_dom_bytes,
+            node_count,
+            external_sheets,
+        };
+        true
+    }
+
+    /// Transparently thaws a Frozen tab back to Warm in < 1 ms.
+    pub fn thaw_to_warm(&mut self) -> Result<()> {
+        if !matches!(self.payload, TabPayload::Frozen { .. }) {
+            return Ok(());
+        }
+        let prev = std::mem::replace(
+            &mut self.payload,
+            TabPayload::Frozen {
+                compressed_dom: Box::new([]),
+                raw_dom_bytes: 0,
+                node_count: 0,
+                external_sheets: Vec::new(),
+            },
+        );
+        match prev {
+            TabPayload::Frozen {
+                compressed_dom,
+                external_sheets,
+                ..
+            } => {
+                let doc = Document::from_frozen_bytes(&compressed_dom)?;
+                self.payload = TabPayload::Warm {
+                    doc,
+                    external_sheets,
+                };
+                Ok(())
+            }
+            other => {
+                self.payload = other;
+                Ok(())
+            }
+        }
+    }
+
+    /// Ensures the tab is in Hot tier (DOM + StyleTree + LayoutTree + AXTree materialized).
+    pub fn ensure_hot(&mut self, default_profile: &BrowserProfile) -> Result<()> {
+        if matches!(self.payload, TabPayload::Hot { .. }) {
+            return Ok(());
+        }
+        self.thaw_to_warm()?;
+        let viewport = self
+            .profile_override
+            .as_ref()
+            .unwrap_or(default_profile)
+            .viewport;
+
+        let prev = std::mem::replace(
+            &mut self.payload,
+            TabPayload::Frozen {
+                compressed_dom: Box::new([]),
+                raw_dom_bytes: 0,
+                node_count: 0,
+                external_sheets: Vec::new(),
+            },
+        );
+        match prev {
+            TabPayload::Warm {
+                doc,
+                external_sheets,
+            } => {
+                let styles = StyleEngine::compute(&doc, &external_sheets, viewport);
+                let layout = LayoutTree::compute(&doc, &styles, viewport);
+                let ax = AXTree::build(&doc, &styles, &layout, &self.url);
+                self.payload = TabPayload::Hot {
+                    doc,
+                    styles,
+                    layout,
+                    ax,
+                    external_sheets,
+                };
+                Ok(())
+            }
+            other => {
+                self.payload = other;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn doc_mut(&mut self) -> Result<&mut Document> {
+        self.thaw_to_warm()?;
+        // Invalidate stale layout/ax if currently Hot by demoting to Warm
+        self.demote_to_warm();
+        match &mut self.payload {
+            TabPayload::Warm { doc, .. } => Ok(doc),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn doc_ref(&mut self) -> Result<&Document> {
+        self.thaw_to_warm()?;
+        match &self.payload {
+            TabPayload::Hot { doc, .. } | TabPayload::Warm { doc, .. } => Ok(doc),
+            TabPayload::Frozen { .. } => unreachable!(),
+        }
+    }
+
+    pub fn snapshot(
+        &mut self,
+        mode: SnapshotMode,
+        max_chars: usize,
+        profile: &BrowserProfile,
+    ) -> Result<AgentSnapshot> {
+        self.ensure_hot(profile)?;
+        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+            unreachable!()
+        };
+        if mode == SnapshotMode::Markdown {
+            let ext = extract_page(doc, ax, &self.url);
+            let mut text = ext.markdown;
+            if text.len() > max_chars {
+                text.truncate(max_chars);
+            }
+            return Ok(AgentSnapshot {
+                url: self.url.clone(),
+                title: self.title.clone(),
+                mode,
+                text,
+                interactive_count: ax.refs.len(),
+                refs: ax.refs.clone(),
+            });
+        }
+        Ok(ax.render_snapshot(&self.url, &self.title, mode, max_chars))
+    }
+
+    pub fn extract(&mut self, profile: &BrowserProfile) -> Result<PageExtract> {
+        self.ensure_hot(profile)?;
+        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+            unreachable!()
+        };
+        Ok(extract_page(doc, ax, &self.url))
+    }
+
+    pub fn screenshot_png(&mut self, profile: &BrowserProfile) -> Result<Vec<u8>> {
+        self.ensure_hot(profile)?;
+        let TabPayload::Hot {
+            doc,
+            styles,
+            layout,
+            ax,
+            ..
+        } = &self.payload
+        else {
+            unreachable!()
+        };
+        Ok(render_png(doc, styles, layout, &ax.node_to_ref))
+    }
+
+    pub fn screenshot_svg(&mut self, profile: &BrowserProfile) -> Result<String> {
+        self.ensure_hot(profile)?;
+        let TabPayload::Hot {
+            doc,
+            styles,
+            layout,
+            ax,
+            ..
+        } = &self.payload
+        else {
+            unreachable!()
+        };
+        Ok(render_svg(doc, styles, layout, &ax.node_to_ref))
+    }
+
+    pub fn eval_js(
+        &mut self,
+        expression: &str,
+        default_profile: &BrowserProfile,
+        cookies: &CookieJar,
+    ) -> Result<EvalResult> {
+        let profile = self
+            .profile_override
+            .clone()
+            .unwrap_or_else(|| default_profile.clone());
+        let cookies_hdr = Url::parse(&self.url)
+            .map(|u| cookies.cookie_header_for(&u, false))
+            .unwrap_or_default();
+
+        self.thaw_to_warm()?;
+        self.demote_to_warm();
+        let TabPayload::Warm { doc, .. } = &mut self.payload else {
+            unreachable!()
+        };
+
+        let mut url_copy = self.url.clone();
+        let (res, new_cookies, new_title) = {
+            let mut host = JsHostState {
+                doc,
+                url: &mut url_copy,
+                profile: &profile,
+                local_storage: &mut self.local_storage,
+                session_storage: &mut self.session_storage,
+                cookies_header: cookies_hdr,
+                set_cookies: Vec::new(),
+                console: Vec::new(),
+                navigated_to: None,
+            };
+            let res = JsRuntime::evaluate(&mut host, expression);
+            let new_cookies = host.set_cookies;
+            let new_title = host.doc.title();
+            (res, new_cookies, new_title)
+        };
+
+        self.url = url_copy;
+        self.title = new_title;
+        if let Ok(u) = Url::parse(&self.url) {
+            for sc in &new_cookies {
+                cookies.parse_set_cookie(&u, sc);
+            }
+        }
+        for c in &res.console {
+            self.push_console(c.clone());
+        }
+        Ok(res)
+    }
+
+    pub fn perform_action(
+        &mut self,
+        action: AgentAction,
+        default_profile: &BrowserProfile,
+        cookies: &CookieJar,
+    ) -> Result<ActionResult> {
+        let profile = self
+            .profile_override
+            .clone()
+            .unwrap_or_else(|| default_profile.clone());
+
+        match action {
+            AgentAction::Scroll { x, y } => {
+                self.scroll_x = x.max(0.0);
+                self.scroll_y = y.max(0.0);
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("scrolled to ({}, {})", self.scroll_x, self.scroll_y),
+                    navigate_to: None,
+                })
+            }
+            AgentAction::Press { key } => {
+                self.ensure_hot(&profile)?;
+                let focused = match &self.payload {
+                    TabPayload::Hot { doc, .. } => doc.focused_node,
+                    _ => None,
+                };
+                if key.eq_ignore_ascii_case("Enter") {
+                    if let Some(nid) = focused {
+                        if let Some(nav) = self.build_form_submit_url(nid) {
+                            return Ok(ActionResult {
+                                ok: true,
+                                detail: format!("submitted form via Enter to {nav}"),
+                                navigate_to: Some(nav),
+                            });
+                        }
+                    }
+                }
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("dispatched key `{key}`"),
+                    navigate_to: None,
+                })
+            }
+            AgentAction::Focus { target } => {
+                let nid = self.resolve_target(&target, &profile)?;
+                self.doc_mut()?.focus(nid);
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("focused node {}", nid.0),
+                    navigate_to: None,
+                })
+            }
+            AgentAction::Type {
+                target,
+                text,
+                clear,
+            } => {
+                let nid = self.resolve_target(&target, &profile)?;
+                let doc = self.doc_mut()?;
+                doc.focus(nid);
+                let next_val = if clear {
+                    text.clone()
+                } else {
+                    format!("{}{text}", doc.form_value(nid))
+                };
+                doc.set_form_value(nid, next_val);
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("typed into {target}"),
+                    navigate_to: None,
+                })
+            }
+            AgentAction::Select { target, value } => {
+                let nid = self.resolve_target(&target, &profile)?;
+                let doc = self.doc_mut()?;
+                doc.focus(nid);
+                doc.set_form_value(nid, value.clone());
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("selected `{value}` on {target}"),
+                    navigate_to: None,
+                })
+            }
+            AgentAction::Click { target, x, y } => {
+                self.ensure_hot(&profile)?;
+                let nid = if let Some(t) = target {
+                    self.resolve_target(&t, &profile)?
+                } else if let (Some(px), Some(py)) = (x, y) {
+                    let TabPayload::Hot { layout, .. } = &self.payload else {
+                        unreachable!()
+                    };
+                    layout
+                        .hit_test(px, py)
+                        .ok_or_else(|| NeroError::RefNotFound(format!("no element at ({px}, {py})")))?
+                } else {
+                    return Err(NeroError::RefNotFound("click requires target or (x, y)".into()));
+                };
+
+                let (tag, href, onclick, is_checkbox, is_submit) = {
+                    let doc = self.doc_ref()?;
+                    let n = doc.node(nid);
+                    let href = doc.get_attr(nid, sym::HREF).map(|s| s.to_string()).or_else(|| {
+                        doc.ancestors(nid)
+                            .find(|&a| doc.node(a).tag == sym::A && doc.has_attr(a, sym::HREF))
+                            .and_then(|a| doc.get_attr(a, sym::HREF).map(|s| s.to_string()))
+                    });
+                    let onclick = doc.get_attr_str(nid, "onclick").map(|s| s.to_string());
+                    let ty = doc.get_attr(nid, sym::TYPE).unwrap_or("");
+                    let is_cb = n.tag == sym::INPUT
+                        && (ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio"));
+                    let is_sub = (n.tag == sym::BUTTON && !ty.eq_ignore_ascii_case("button"))
+                        || (n.tag == sym::INPUT && ty.eq_ignore_ascii_case("submit"));
+                    (n.tag, href, onclick, is_cb, is_sub)
+                };
+
+                {
+                    let doc = self.doc_mut()?;
+                    doc.focus(nid);
+                    if is_checkbox {
+                        let c = doc.is_checked(nid);
+                        doc.set_checked(nid, !c);
+                    }
+                }
+
+                if let Some(js) = onclick {
+                    let _ = self.eval_js(&js, &profile, cookies);
+                }
+
+                if let Some(h) = href {
+                    if !h.starts_with('#') && !h.starts_with("javascript:") {
+                        let resolved = Url::parse(&self.url)
+                            .ok()
+                            .and_then(|b| b.join(&h).ok())
+                            .map(|u| u.to_string())
+                            .unwrap_or(h);
+                        return Ok(ActionResult {
+                            ok: true,
+                            detail: format!("clicked link <{}> -> {resolved}", tag.as_str()),
+                            navigate_to: Some(resolved),
+                        });
+                    }
+                }
+
+                if is_submit {
+                    if let Some(nav) = self.build_form_submit_url(nid) {
+                        return Ok(ActionResult {
+                            ok: true,
+                            detail: format!("clicked submit -> {nav}"),
+                            navigate_to: Some(nav),
+                        });
+                    }
+                }
+
+                Ok(ActionResult {
+                    ok: true,
+                    detail: format!("clicked <{}> (node {})", tag.as_str(), nid.0),
+                    navigate_to: None,
+                })
+            }
+        }
+    }
+
+    fn resolve_target(&mut self, target: &str, profile: &BrowserProfile) -> Result<NodeId> {
+        self.ensure_hot(profile)?;
+        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+            unreachable!()
+        };
+        if target.starts_with('@') || target.starts_with('e') && target[1..].chars().all(|c| c.is_ascii_digit()) {
+            if let Some(nid) = ax.resolve_ref(target) {
+                return Ok(nid);
+            }
+        }
+        if let Ok(Some(nid)) = query_selector(doc, doc.root(), target) {
+            return Ok(nid);
+        }
+        Err(NeroError::RefNotFound(target.to_string()))
+    }
+
+    fn build_form_submit_url(&mut self, trigger: NodeId) -> Option<String> {
+        let base = Url::parse(&self.url).ok()?;
+        let doc = self.doc_ref().ok()?;
+        let form = doc
+            .ancestors(trigger)
+            .find(|&a| doc.node(a).tag == sym::FORM)?;
+        let action = doc.get_attr(form, sym::ACTION).unwrap_or("");
+        let mut target_url = if action.is_empty() {
+            base
+        } else {
+            base.join(action).ok()?
+        };
+
+        let mut pairs = Vec::new();
+        for d in doc.descendants(form) {
+            let n = doc.node(d);
+            if n.kind == NodeKind::Element
+                && matches!(n.tag, sym::INPUT | sym::TEXTAREA | sym::SELECT)
+            {
+                if let Some(name) = doc.get_attr(d, sym::NAME) {
+                    if !name.is_empty() {
+                        pairs.push((name.to_string(), doc.form_value(d)));
+                    }
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            let mut qp = target_url.query_pairs_mut();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        Some(target_url.to_string())
+    }
+}

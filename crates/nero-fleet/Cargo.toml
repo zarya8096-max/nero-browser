@@ -1,0 +1,23 @@
+[package]
+name = "nero-fleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+nero-ax.workspace = true
+nero-core.workspace = true
+nero-dom.workspace = true
+nero-js.workspace = true
+nero-layout.workspace = true
+nero-net.workspace = true
+nero-style.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+uuid.workspace = true

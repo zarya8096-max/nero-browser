@@ -1,0 +1,180 @@
+mod bench;
+mod server;
+
+use clap::{Parser, Subcommand};
+use nero_ax::SnapshotMode;
+use nero_core::{BrowserProfile, DevicePreset, MemoryBudget};
+use nero_fleet::{BrowserFleet, FleetConfig};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "nero-browser",
+    version,
+    about = "Ultra-lightweight Rust browser engine for AI agents & bots — thousands of tabs under 1 GB RAM with Chromium fidelity."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the Nero Browser server (CDP v1.3 + REST API + HTTP MCP + Live Dashboard)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long, default_value_t = 900)]
+        max_memory_mb: usize,
+        #[arg(long, default_value_t = 64)]
+        max_hot_tabs: usize,
+        #[arg(long, default_value_t = 512)]
+        max_warm_tabs: usize,
+        #[arg(long)]
+        chromium_bridge: Option<String>,
+        #[arg(long, default_value = "linux")]
+        device: String,
+    },
+    /// Run native Model Context Protocol (MCP) server over stdio for AI coding agents
+    Mcp {
+        #[arg(long, default_value_t = 900)]
+        max_memory_mb: usize,
+        #[arg(long)]
+        chromium_bridge: Option<String>,
+    },
+    /// Run multi-thousand-tab RAM, throughput, and LZ4 thaw latency benchmark
+    Bench {
+        #[arg(long, default_value_t = 5000)]
+        tabs: usize,
+        #[arg(long, default_value_t = 900)]
+        budget_mb: usize,
+        #[arg(long, default_value_t = 12)]
+        cards_per_page: usize,
+        #[arg(long, default_value_t = 50)]
+        hot_sample: usize,
+    },
+    /// One-shot agent fetch: load a URL and output compact AX snapshot, Markdown, or JSON extract
+    Fetch {
+        url: String,
+        #[arg(long, default_value = "compact")]
+        format: String,
+    },
+    /// Fetch a URL, execute JavaScript with Chromium DOM/BOM APIs, and print the JSON result
+    Eval {
+        url: String,
+        expression: String,
+    },
+}
+
+fn parse_device(d: &str) -> BrowserProfile {
+    match d.to_ascii_lowercase().as_str() {
+        "mac" | "macos" => BrowserProfile::from_preset(DevicePreset::ChromeDesktopMac),
+        "win" | "windows" => BrowserProfile::from_preset(DevicePreset::ChromeDesktopWindows),
+        "mobile" | "android" => BrowserProfile::from_preset(DevicePreset::ChromeMobileAndroid),
+        _ => BrowserProfile::from_preset(DevicePreset::ChromeDesktopLinux),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Serve {
+            host,
+            port,
+            max_memory_mb,
+            max_hot_tabs,
+            max_warm_tabs,
+            chromium_bridge,
+            device,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .init();
+
+            let mut budget = MemoryBudget::with_max_mb(max_memory_mb);
+            budget.max_hot_tabs = max_hot_tabs;
+            budget.max_warm_tabs = max_warm_tabs;
+
+            let fleet = BrowserFleet::new(FleetConfig {
+                budget,
+                default_profile: parse_device(&device),
+                run_inline_scripts: true,
+                chromium_bridge_ws: chromium_bridge.clone(),
+            });
+
+            let addr = format!("{host}:{port}");
+            let app = server::build_app(fleet, addr.clone());
+            let listener = TcpListener::bind(&addr).await?;
+
+            tracing::info!("Nero Browser listening on http://{addr}");
+            tracing::info!("  Dashboard : http://{addr}/");
+            tracing::info!("  CDP v1.3  : ws://{addr}/devtools/browser  (HTTP: http://{addr}/json/version)");
+            tracing::info!("  REST API  : http://{addr}/v1/tabs");
+            tracing::info!("  HTTP MCP  : http://{addr}/mcp");
+            tracing::info!("  RAM Limit : {max_memory_mb} MB (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, Frozen=LZ4)");
+            if let Some(ws) = chromium_bridge {
+                tracing::info!("  Blink Escalation Bridge: {ws}");
+            }
+
+            axum::serve(listener, app).await?;
+        }
+        Commands::Mcp {
+            max_memory_mb,
+            chromium_bridge,
+        } => {
+            let fleet = BrowserFleet::new(FleetConfig {
+                budget: MemoryBudget::with_max_mb(max_memory_mb),
+                chromium_bridge_ws: chromium_bridge,
+                ..FleetConfig::default()
+            });
+            nero_mcp::run_stdio_mcp(fleet).await?;
+        }
+        Commands::Bench {
+            tabs,
+            budget_mb,
+            cards_per_page,
+            hot_sample,
+        } => {
+            bench::run_benchmark(tabs, budget_mb, cards_per_page, hot_sample);
+        }
+        Commands::Fetch { url, format } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let tab = fleet.create_tab(Some(&url), None).await?;
+            match format.as_str() {
+                "extract" | "json" => {
+                    let ext = fleet.extract(&tab.id)?;
+                    println!("{}", serde_json::to_string_pretty(&ext)?);
+                }
+                "html" => {
+                    println!("{}", fleet.outer_html(&tab.id, nero_dom::NodeId::DOCUMENT)?);
+                }
+                other => {
+                    let mode = match other {
+                        "interactive" => SnapshotMode::Interactive,
+                        "full" => SnapshotMode::Full,
+                        "markdown" => SnapshotMode::Markdown,
+                        "axtree" => SnapshotMode::AxTree,
+                        _ => SnapshotMode::Compact,
+                    };
+                    let snap = fleet.snapshot(&tab.id, mode, 64_000)?;
+                    println!("{}", snap.text);
+                }
+            }
+        }
+        Commands::Eval { url, expression } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let tab = fleet.create_tab(Some(&url), None).await?;
+            let res = fleet.eval_js(&tab.id, &expression)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+    }
+
+    Ok(())
+}

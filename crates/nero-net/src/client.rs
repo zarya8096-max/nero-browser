@@ -1,0 +1,568 @@
+use crate::cookies::CookieJar;
+use crate::inflate::{decompress_deflate, decompress_gzip, decompress_zlib};
+use base64::Engine;
+use bytes::Bytes;
+use nero_core::{BrowserProfile, NeroError, Result};
+use parking_lot::RwLock;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceRule {
+    pub url_substring: String,
+    pub action: RuleAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleAction {
+    Block,
+    Mock { status: u16, content_type: String, body: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkEntry {
+    pub request_id: String,
+    pub url: String,
+    pub method: String,
+    pub status: u16,
+    pub mime_type: String,
+    pub timing_ms: f64,
+    pub encoded_bytes: usize,
+    pub from_cache: bool,
+    pub headers: HashMap<String, String>,
+    pub response_headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub timeout: Duration,
+    pub follow_redirects: bool,
+    pub use_cache: bool,
+}
+
+impl FetchRequest {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            timeout: Duration::from_secs(20),
+            follow_redirects: true,
+            use_cache: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchResponse {
+    pub final_url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub content_type: String,
+    pub body: Bytes,
+    pub timing_ms: f64,
+    pub from_cache: bool,
+}
+
+impl FetchResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Content-addressable shared resource cache across all tabs in the fleet.
+#[derive(Default)]
+pub struct SharedResourceCache {
+    entries: RwLock<HashMap<String, Arc<FetchResponse>>>,
+    max_entries: usize,
+}
+
+impl SharedResourceCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            max_entries,
+        }
+    }
+
+    pub fn get(&self, url: &str) -> Option<Arc<FetchResponse>> {
+        self.entries.read().get(url).cloned()
+    }
+
+    pub fn put(&self, url: String, resp: FetchResponse) {
+        if resp.body.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let mut guard = self.entries.write();
+        if guard.len() >= self.max_entries {
+            guard.clear();
+        }
+        guard.insert(url, Arc::new(resp));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Async Chromium-134-compatible HTTP/1.1 + TLS 1.3 client with exact header ordering,
+/// RFC 6265 cookies, gzip/deflate decoding, `data:`/`about:` schemes, and request interception.
+pub struct HttpClient {
+    tls_config: Arc<ClientConfig>,
+    pub cache: Arc<SharedResourceCache>,
+    pub rules: RwLock<Vec<ResourceRule>>,
+    pub max_body_bytes: usize,
+}
+
+impl Default for HttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpClient {
+    pub fn new() -> Self {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            tls_config: Arc::new(cfg),
+            cache: Arc::new(SharedResourceCache::new(2048)),
+            rules: RwLock::new(Vec::new()),
+            max_body_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    pub fn add_rule(&self, rule: ResourceRule) {
+        self.rules.write().push(rule);
+    }
+
+    pub fn clear_rules(&self) {
+        self.rules.write().clear();
+    }
+
+    pub async fn fetch(
+        &self,
+        req: &FetchRequest,
+        profile: &BrowserProfile,
+        cookies: &CookieJar,
+        extra_headers: &[(String, String)],
+    ) -> Result<FetchResponse> {
+        let started = Instant::now();
+
+        // Check interception rules first
+        {
+            let rules = self.rules.read();
+            for rule in rules.iter() {
+                if req.url.contains(&rule.url_substring) {
+                    match &rule.action {
+                        RuleAction::Block => {
+                            return Err(NeroError::Network(format!(
+                                "blocked by interception rule: {}",
+                                rule.url_substring
+                            )));
+                        }
+                        RuleAction::Mock {
+                            status,
+                            content_type,
+                            body,
+                        } => {
+                            return Ok(FetchResponse {
+                                final_url: req.url.clone(),
+                                status: *status,
+                                headers: vec![("content-type".into(), content_type.clone())],
+                                content_type: content_type.clone(),
+                                body: Bytes::from(body.clone()),
+                                timing_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                from_cache: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Built-in browser schemes (`about:`, `data:`)
+        if req.url == "about:blank" || req.url.is_empty() {
+            return Ok(FetchResponse {
+                final_url: "about:blank".into(),
+                status: 200,
+                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                content_type: "text/html; charset=utf-8".into(),
+                body: Bytes::from_static(b"<!DOCTYPE html><html><head><title></title></head><body></body></html>"),
+                timing_ms: 0.0,
+                from_cache: false,
+            });
+        }
+
+        if req.url == "about:nero" {
+            let html = format!(
+                "<!DOCTYPE html><html><head><title>Nero Browser</title></head><body><h1>Nero Browser</h1><p>Hyper-dense Rust browser engine for AI agents &amp; bots. Profile: {}</p></body></html>",
+                profile.cdp_product_string()
+            );
+            return Ok(FetchResponse {
+                final_url: "about:nero".into(),
+                status: 200,
+                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                content_type: "text/html; charset=utf-8".into(),
+                body: Bytes::from(html),
+                timing_ms: 0.0,
+                from_cache: false,
+            });
+        }
+
+        if let Some(data_rest) = req.url.strip_prefix("data:") {
+            return parse_data_url(&req.url, data_rest);
+        }
+
+        if req.use_cache && req.method.eq_ignore_ascii_case("GET") {
+            if let Some(cached) = self.cache.get(&req.url) {
+                let mut r = (*cached).clone();
+                r.from_cache = true;
+                r.timing_ms = started.elapsed().as_secs_f64() * 1000.0;
+                return Ok(r);
+            }
+        }
+
+        let mut current_url = Url::parse(&req.url)
+            .map_err(|e| NeroError::InvalidUrl(format!("{}: {e}", req.url)))?;
+        let mut method = req.method.clone();
+        let mut body = req.body.clone();
+
+        for _hop in 0..10 {
+            let raw = tokio::time::timeout(
+                req.timeout,
+                self.send_single(
+                    &current_url,
+                    &method,
+                    &req.headers,
+                    extra_headers,
+                    body.as_deref(),
+                    profile,
+                    cookies,
+                ),
+            )
+            .await
+            .map_err(|_| NeroError::Network(format!("request timed out: {current_url}")))??;
+
+            // Store Set-Cookie headers
+            for (k, v) in &raw.headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    cookies.parse_set_cookie(&current_url, v);
+                }
+            }
+
+            if req.follow_redirects && matches!(raw.status, 301 | 302 | 303 | 307 | 308) {
+                if let Some((_, loc)) = raw
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                {
+                    if let Ok(next) = current_url.join(loc) {
+                        current_url = next;
+                        if matches!(raw.status, 301 | 302 | 303) {
+                            method = "GET".into();
+                            body = None;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let resp = FetchResponse {
+                final_url: current_url.to_string(),
+                status: raw.status,
+                headers: raw.headers,
+                content_type: raw.content_type,
+                body: raw.body,
+                timing_ms: started.elapsed().as_secs_f64() * 1000.0,
+                from_cache: false,
+            };
+
+            if req.use_cache && method.eq_ignore_ascii_case("GET") && resp.status == 200 {
+                self.cache.put(req.url.clone(), resp.clone());
+            }
+
+            return Ok(resp);
+        }
+
+        Err(NeroError::Network("too many redirects (>10)".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_single(
+        &self,
+        url: &Url,
+        method: &str,
+        req_headers: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+        profile: &BrowserProfile,
+        cookies: &CookieJar,
+    ) -> Result<RawHttpResponse> {
+        let scheme = url.scheme();
+        let is_tls = match scheme {
+            "https" => true,
+            "http" => false,
+            other => return Err(NeroError::InvalidUrl(format!("unsupported scheme: {other}"))),
+        };
+
+        let host = url
+            .host_str()
+            .ok_or_else(|| NeroError::InvalidUrl("missing host".into()))?;
+        let port = url.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
+
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let host_header = match url.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        };
+
+        // Construct exact Chromium 134 HTTP/1.1 wire header order
+        let mut wire = String::with_capacity(512);
+        wire.push_str(&format!("{method} {path_and_query} HTTP/1.1\r\n"));
+        wire.push_str(&format!("Host: {host_header}\r\n"));
+        wire.push_str("Connection: close\r\n");
+        wire.push_str(&format!("sec-ch-ua: {}\r\n", profile.sec_ch_ua));
+        wire.push_str(&format!("sec-ch-ua-mobile: {}\r\n", profile.sec_ch_ua_mobile));
+        wire.push_str(&format!("sec-ch-ua-platform: {}\r\n", profile.sec_ch_ua_platform));
+        wire.push_str("Upgrade-Insecure-Requests: 1\r\n");
+        wire.push_str(&format!("User-Agent: {}\r\n", profile.user_agent));
+        wire.push_str("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n");
+        wire.push_str("Sec-Fetch-Site: none\r\n");
+        wire.push_str("Sec-Fetch-Mode: navigate\r\n");
+        wire.push_str("Sec-Fetch-User: ?1\r\n");
+        wire.push_str("Sec-Fetch-Dest: document\r\n");
+        wire.push_str("Accept-Encoding: gzip, deflate\r\n");
+        wire.push_str(&format!("Accept-Language: {}\r\n", profile.accept_language));
+
+        let cookie_hdr = cookies.cookie_header_for(url, true);
+        if !cookie_hdr.is_empty() {
+            wire.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
+        }
+        for (k, v) in extra_headers.iter().chain(req_headers.iter()) {
+            wire.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        wire.push_str("\r\n");
+
+        let mut req_bytes = wire.into_bytes();
+        if let Some(b) = body {
+            req_bytes.extend_from_slice(b);
+        }
+
+        let addr = format!("{host}:{port}");
+        let raw_bytes = if is_tls {
+            let tls_cfg = Arc::clone(&self.tls_config);
+            let server_name = ServerName::try_from(host.to_string())
+                .map_err(|e| NeroError::Network(format!("invalid TLS server name: {e}")))?;
+            let max_bytes = self.max_body_bytes;
+            // Run rustls TLS 1.3 handshake + transfer cleanly on blocking pool to avoid manual poll bugs
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let tcp = std::net::TcpStream::connect(&addr)
+                    .map_err(|e| NeroError::Network(format!("connect {addr}: {e}")))?;
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
+                let conn = ClientConnection::new(tls_cfg, server_name)
+                    .map_err(|e| NeroError::Network(format!("tls init: {e}")))?;
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                stream
+                    .write_all(&req_bytes)
+                    .map_err(|e| NeroError::Network(format!("tls write: {e}")))?;
+                stream
+                    .flush()
+                    .map_err(|e| NeroError::Network(format!("tls flush: {e}")))?;
+                let mut buf = Vec::with_capacity(8192);
+                let mut tmp = [0u8; 8192];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if buf.len() + n > max_bytes {
+                                return Err(NeroError::Network("response exceeded max body cap".into()));
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(NeroError::Network(format!("tls read: {e}"))),
+                    }
+                }
+                Ok(buf)
+            })
+            .await
+            .map_err(|e| NeroError::Network(format!("tls task join: {e}")))??
+        } else {
+            let mut tcp = TcpStream::connect(&addr)
+                .await
+                .map_err(|e| NeroError::Network(format!("connect {addr}: {e}")))?;
+            tcp.write_all(&req_bytes)
+                .await
+                .map_err(|e| NeroError::Network(format!("http write: {e}")))?;
+            let mut buf = Vec::with_capacity(8192);
+            let mut tmp = [0u8; 8192];
+            loop {
+                let n = tcp
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| NeroError::Network(format!("http read: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() + n > self.max_body_bytes {
+                    return Err(NeroError::Network("response exceeded max body cap".into()));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            buf
+        };
+
+        parse_http_response(&raw_bytes)
+    }
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    content_type: String,
+    body: Bytes,
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<RawHttpResponse> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| NeroError::Network("malformed HTTP response: missing header terminator".into()))?;
+
+    let head_str = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| NeroError::Network("missing HTTP status line".into()))?;
+    let status: u16 = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+
+    let mut headers = Vec::new();
+    let mut is_chunked = false;
+    let mut content_encoding = String::new();
+    let mut content_type = "text/html; charset=utf-8".to_string();
+
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if key == "content-encoding" {
+                content_encoding = val.to_ascii_lowercase();
+            } else if key == "content-type" {
+                content_type = val.clone();
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let raw_body = &raw[split + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
+
+    let decoded = match content_encoding.trim() {
+        "gzip" | "x-gzip" => decompress_gzip(&body_bytes).unwrap_or(body_bytes),
+        "deflate" => decompress_zlib(&body_bytes)
+            .or_else(|_| decompress_deflate(&body_bytes))
+            .unwrap_or(body_bytes),
+        _ => body_bytes,
+    };
+
+    Ok(RawHttpResponse {
+        status,
+        headers,
+        content_type,
+        body: Bytes::from(decoded),
+    })
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&data[..pos]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        data = &data[pos + 2..];
+        if size == 0 || size > data.len() {
+            break;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = if data.len() >= size + 2 {
+            &data[size + 2..]
+        } else {
+            &[]
+        };
+    }
+    out
+}
+
+fn parse_data_url(full: &str, rest: &str) -> Result<FetchResponse> {
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(NeroError::InvalidUrl("invalid data: URL".into()));
+    };
+    let is_b64 = meta.ends_with(";base64");
+    let mime = meta
+        .trim_end_matches(";base64")
+        .trim();
+    let content_type = if mime.is_empty() {
+        "text/html; charset=utf-8".to_string()
+    } else {
+        mime.to_string()
+    };
+    let bytes = if is_b64 {
+        base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .map_err(|e| NeroError::InvalidUrl(format!("invalid base64 data url: {e}")))?
+    } else {
+        percent_encoding::percent_decode_str(payload).collect()
+    };
+    Ok(FetchResponse {
+        final_url: full.to_string(),
+        status: 200,
+        headers: vec![("content-type".into(), content_type.clone())],
+        content_type,
+        body: Bytes::from(bytes),
+        timing_ms: 0.0,
+        from_cache: false,
+    })
+}

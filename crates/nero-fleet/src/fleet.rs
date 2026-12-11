@@ -1,0 +1,907 @@
+use crate::bridge::ChromiumBridge;
+use crate::tab::{ActionResult, AgentAction, HistoryEntry, Tab, TabInfo, TabPayload, TabTier};
+use nero_ax::{AXNode, AgentSnapshot, PageExtract, SnapshotMode};
+use nero_core::{
+    BrowserProfile, MemoryBudget, MemoryPressure, MemoryReport, NeroError, Result, SystemMemory,
+};
+use nero_dom::NodeId;
+use nero_js::{ConsoleEntry, EvalResult};
+use nero_layout::BoxModel;
+use nero_net::{Cookie, CookieJar, FetchRequest, HttpClient, NetworkEntry, ResourceRule};
+use nero_style::{query_selector, query_selector_all, SharedStylesheetCache};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct FleetConfig {
+    pub budget: MemoryBudget,
+    pub default_profile: BrowserProfile,
+    pub run_inline_scripts: bool,
+    pub chromium_bridge_ws: Option<String>,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            budget: MemoryBudget::default(),
+            default_profile: BrowserProfile::default(),
+            run_inline_scripts: true,
+            chromium_bridge_ws: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkTabInput {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub context_id: Option<String>,
+    #[serde(default)]
+    pub freeze_immediately: bool,
+}
+
+pub struct BrowserContext {
+    pub id: String,
+    pub cookies: Arc<CookieJar>,
+    pub profile: RwLock<BrowserProfile>,
+    pub extra_headers: RwLock<Vec<(String, String)>>,
+}
+
+impl BrowserContext {
+    pub fn new(id: String, profile: BrowserProfile) -> Self {
+        Self {
+            id,
+            cookies: Arc::new(CookieJar::new()),
+            profile: RwLock::new(profile),
+            extra_headers: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+/// Hyper-dense multi-thousand-tab Browser Fleet Manager with automatic 3-tier memory lifecycle
+/// (Hot → Warm → LZ4 Frozen) and hard RAM budget enforcement strictly under 1 GB.
+pub struct BrowserFleet {
+    pub config: RwLock<FleetConfig>,
+    pub http: Arc<HttpClient>,
+    pub bridge: Option<Arc<ChromiumBridge>>,
+    contexts: RwLock<HashMap<String, Arc<BrowserContext>>>,
+    tabs: RwLock<HashMap<String, Arc<Mutex<Tab>>>>,
+    clock: AtomicU64,
+    req_counter: AtomicU64,
+}
+
+impl BrowserFleet {
+    pub fn new(config: FleetConfig) -> Arc<Self> {
+        let default_ctx = Arc::new(BrowserContext::new(
+            "default".into(),
+            config.default_profile.clone(),
+        ));
+        let mut contexts = HashMap::new();
+        contexts.insert("default".into(), default_ctx);
+
+        let bridge = config
+            .chromium_bridge_ws
+            .as_ref()
+            .map(|ws| Arc::new(ChromiumBridge::new(ws.clone())));
+
+        Arc::new(Self {
+            config: RwLock::new(config),
+            http: Arc::new(HttpClient::new()),
+            bridge,
+            contexts: RwLock::new(contexts),
+            tabs: RwLock::new(HashMap::with_capacity(2048)),
+            clock: AtomicU64::new(1),
+            req_counter: AtomicU64::new(1),
+        })
+    }
+
+    #[inline]
+    fn tick_seq(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn create_context(&self, profile: Option<BrowserProfile>) -> String {
+        let id = format!("ctx-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let prof = profile.unwrap_or_else(|| self.config.read().default_profile.clone());
+        self.contexts
+            .write()
+            .insert(id.clone(), Arc::new(BrowserContext::new(id.clone(), prof)));
+        id
+    }
+
+    pub fn dispose_context(&self, context_id: &str) -> Result<()> {
+        if context_id == "default" {
+            return Err(NeroError::ContextNotFound("cannot dispose default context".into()));
+        }
+        self.contexts
+            .write()
+            .remove(context_id)
+            .ok_or_else(|| NeroError::ContextNotFound(context_id.to_string()))?;
+        let to_remove: Vec<String> = self
+            .tabs
+            .read()
+            .iter()
+            .filter(|(_, t)| t.lock().context_id == context_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut tabs = self.tabs.write();
+        for id in to_remove {
+            tabs.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn get_context(&self, context_id: &str) -> Result<Arc<BrowserContext>> {
+        self.contexts
+            .read()
+            .get(context_id)
+            .cloned()
+            .ok_or_else(|| NeroError::ContextNotFound(context_id.to_string()))
+    }
+
+    pub fn list_contexts(&self) -> Vec<String> {
+        self.contexts.read().keys().cloned().collect()
+    }
+
+    fn get_tab(&self, tab_id: &str) -> Result<Arc<Mutex<Tab>>> {
+        self.tabs
+            .read()
+            .get(tab_id)
+            .cloned()
+            .ok_or_else(|| NeroError::TabNotFound(tab_id.to_string()))
+    }
+
+    pub async fn create_tab(&self, url: Option<&str>, context_id: Option<&str>) -> Result<TabInfo> {
+        let ctx_id = context_id.unwrap_or("default").to_string();
+        let _ = self.get_context(&ctx_id)?;
+        let tab_id = format!("tab-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let seq = self.tick_seq();
+        let tab = Arc::new(Mutex::new(Tab::new(tab_id.clone(), ctx_id, seq)));
+        self.tabs.write().insert(tab_id.clone(), Arc::clone(&tab));
+
+        if let Some(u) = url {
+            if !u.is_empty() && u != "about:blank" {
+                self.navigate(&tab_id, u).await?;
+            }
+        }
+        self.enforce_memory_budget();
+        let info = tab.lock().info();
+        Ok(info)
+    }
+
+    pub fn create_tab_with_html(
+        &self,
+        url: &str,
+        html: &str,
+        context_id: Option<&str>,
+        freeze_immediately: bool,
+    ) -> Result<TabInfo> {
+        let ctx_id = context_id.unwrap_or("default").to_string();
+        let ctx = self.get_context(&ctx_id)?;
+        let tab_id = format!("tab-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let seq = self.tick_seq();
+        let run_js = self.config.read().run_inline_scripts;
+        let profile = ctx.profile.read().clone();
+
+        let mut tab = Tab::new(tab_id.clone(), ctx_id, seq);
+        tab.load_html(
+            url.to_string(),
+            html,
+            Vec::new(),
+            true,
+            run_js,
+            &profile,
+            &ctx.cookies,
+        );
+        if freeze_immediately {
+            tab.freeze();
+        }
+        let info = tab.info();
+        self.tabs.write().insert(tab_id, Arc::new(Mutex::new(tab)));
+        if !freeze_immediately || seq % 128 == 0 {
+            self.enforce_memory_budget();
+        }
+        Ok(info)
+    }
+
+    /// Creates hundreds or thousands of tabs with instant tiering to stay well under RAM budget.
+    pub async fn bulk_create_tabs(&self, specs: Vec<BulkTabInput>) -> Result<Vec<TabInfo>> {
+        let mut results = Vec::with_capacity(specs.len());
+        let budget = self.config.read().budget;
+        let auto_freeze_threshold = budget.max_warm_tabs;
+
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let url = spec.url.as_deref().unwrap_or("about:blank");
+            if let Some(html) = spec.html {
+                let freeze = spec.freeze_immediately || idx >= auto_freeze_threshold;
+                let info =
+                    self.create_tab_with_html(url, &html, spec.context_id.as_deref(), freeze)?;
+                results.push(info);
+            } else {
+                let info = self.create_tab(Some(url), spec.context_id.as_deref()).await?;
+                if spec.freeze_immediately || idx >= auto_freeze_threshold {
+                    let _ = self.freeze_tab(&info.id);
+                }
+                results.push(self.tab_info(&info.id)?);
+            }
+        }
+        self.enforce_memory_budget();
+        Ok(results)
+    }
+
+    pub fn close_tab(&self, tab_id: &str) -> Result<()> {
+        self.tabs
+            .write()
+            .remove(tab_id)
+            .ok_or_else(|| NeroError::TabNotFound(tab_id.to_string()))?;
+        Ok(())
+    }
+
+    pub fn close_all_tabs(&self) -> usize {
+        let mut tabs = self.tabs.write();
+        let n = tabs.len();
+        tabs.clear();
+        n
+    }
+
+    pub fn tab_info(&self, tab_id: &str) -> Result<TabInfo> {
+        Ok(self.get_tab(tab_id)?.lock().info())
+    }
+
+    pub fn list_tabs(&self) -> Vec<TabInfo> {
+        let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+        tabs.into_iter().map(|t| t.lock().info()).collect()
+    }
+
+    pub async fn navigate(&self, tab_id: &str, url: &str) -> Result<TabInfo> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let (ctx_id, tab_extra, profile_override) = {
+            let t = tab_arc.lock();
+            (
+                t.context_id.clone(),
+                t.extra_headers.clone(),
+                t.profile_override.clone(),
+            )
+        };
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = profile_override.unwrap_or_else(|| ctx.profile.read().clone());
+        let mut headers = ctx.extra_headers.read().clone();
+        headers.extend(tab_extra);
+
+        let req = FetchRequest::get(url);
+        let resp = self
+            .http
+            .fetch(&req, &profile, &ctx.cookies, &headers)
+            .await?;
+
+        let html = resp.text();
+        let req_id = format!("req-{}", self.req_counter.fetch_add(1, Ordering::Relaxed));
+        let net_entry = NetworkEntry {
+            request_id: req_id,
+            url: resp.final_url.clone(),
+            method: "GET".into(),
+            status: resp.status,
+            mime_type: resp.content_type.clone(),
+            timing_ms: resp.timing_ms,
+            encoded_bytes: resp.body.len(),
+            from_cache: resp.from_cache,
+            headers: HashMap::new(),
+            response_headers: resp.headers.into_iter().collect(),
+        };
+
+        let run_js = self.config.read().run_inline_scripts;
+        let seq = self.tick_seq();
+        let info = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.push_network(net_entry);
+            t.load_html(
+                resp.final_url,
+                &html,
+                Vec::new(),
+                true,
+                run_js,
+                &profile,
+                &ctx.cookies,
+            );
+            t.last_response_body = if html.len() <= 256 * 1024 {
+                Some(html)
+            } else {
+                None
+            };
+            t.info()
+        };
+
+        self.enforce_memory_budget();
+        Ok(info)
+    }
+
+    pub fn set_document_content(&self, tab_id: &str, html: &str) -> Result<TabInfo> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = ctx.profile.read().clone();
+        let run_js = self.config.read().run_inline_scripts;
+        let seq = self.tick_seq();
+
+        let info = {
+            let mut t = tab_arc.lock();
+            let cur_url = t.url.clone();
+            t.last_touched_seq = seq;
+            t.load_html(cur_url, html, Vec::new(), false, run_js, &profile, &ctx.cookies);
+            t.info()
+        };
+        self.enforce_memory_budget();
+        Ok(info)
+    }
+
+    pub async fn reload(&self, tab_id: &str) -> Result<TabInfo> {
+        let url = self.get_tab(tab_id)?.lock().url.clone();
+        self.navigate(tab_id, &url).await
+    }
+
+    pub fn navigation_history(&self, tab_id: &str) -> Result<(usize, Vec<HistoryEntry>)> {
+        let tab = self.get_tab(tab_id)?;
+        let t = tab.lock();
+        Ok((t.history_index, t.history.clone()))
+    }
+
+    pub async fn navigate_to_history_entry(&self, tab_id: &str, entry_id: u32) -> Result<TabInfo> {
+        let url = {
+            let tab = self.get_tab(tab_id)?;
+            let mut t = tab.lock();
+            let pos = t
+                .history
+                .iter()
+                .position(|h| h.id == entry_id)
+                .ok_or_else(|| NeroError::InvalidUrl(format!("history entry {entry_id} not found")))?;
+            t.history_index = pos;
+            t.history[pos].url.clone()
+        };
+        self.navigate(tab_id, &url).await
+    }
+
+    pub fn snapshot(&self, tab_id: &str, mode: SnapshotMode, max_chars: usize) -> Result<AgentSnapshot> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let seq = self.tick_seq();
+        let snap = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.snapshot(mode, max_chars, &profile)?
+        };
+        self.enforce_memory_budget();
+        Ok(snap)
+    }
+
+    pub fn ax_tree(&self, tab_id: &str) -> Result<Vec<AXNode>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let seq = self.tick_seq();
+        let nodes = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.ensure_hot(&profile)?;
+            match &t.payload {
+                TabPayload::Hot { ax, .. } => ax.nodes.clone(),
+                _ => Vec::new(),
+            }
+        };
+        self.enforce_memory_budget();
+        Ok(nodes)
+    }
+
+    pub fn extract(&self, tab_id: &str) -> Result<PageExtract> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let seq = self.tick_seq();
+        let ext = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.extract(&profile)?
+        };
+        self.enforce_memory_budget();
+        Ok(ext)
+    }
+
+    pub fn eval_js(&self, tab_id: &str, expression: &str) -> Result<EvalResult> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = ctx.profile.read().clone();
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        t.eval_js(expression, &profile, &ctx.cookies)
+    }
+
+    pub async fn act(&self, tab_id: &str, action: AgentAction) -> Result<ActionResult> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = ctx.profile.read().clone();
+        let seq = self.tick_seq();
+
+        let res = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.perform_action(action, &profile, &ctx.cookies)?
+        };
+
+        if let Some(next_url) = &res.navigate_to {
+            let _ = self.navigate(tab_id, next_url).await?;
+        }
+        Ok(res)
+    }
+
+    pub fn query_selector(&self, tab_id: &str, root: NodeId, selector: &str) -> Result<Option<NodeId>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        let doc = t.doc_ref()?;
+        query_selector(doc, root, selector)
+    }
+
+    pub fn query_selector_all(&self, tab_id: &str, root: NodeId, selector: &str) -> Result<Vec<NodeId>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        let doc = t.doc_ref()?;
+        query_selector_all(doc, root, selector)
+    }
+
+    pub fn outer_html(&self, tab_id: &str, node: NodeId) -> Result<String> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        let doc = t.doc_ref()?;
+        if doc.get(node).is_none() {
+            return Err(NeroError::NodeNotFound(node.0));
+        }
+        Ok(doc.outer_html(node))
+    }
+
+    pub fn set_outer_html(&self, tab_id: &str, node: NodeId, html: &str) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_mut()?;
+        if doc.get(node).is_none() {
+            return Err(NeroError::NodeNotFound(node.0));
+        }
+        doc.set_inner_html(node, html);
+        Ok(())
+    }
+
+    pub fn get_attributes(&self, tab_id: &str, node: NodeId) -> Result<Vec<String>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_ref()?;
+        if doc.get(node).is_none() {
+            return Err(NeroError::NodeNotFound(node.0));
+        }
+        let mut flat = Vec::new();
+        for (k, v) in doc.attrs_iter(node) {
+            flat.push(k.as_str().to_string());
+            flat.push(v.to_string());
+        }
+        Ok(flat)
+    }
+
+    pub fn set_attribute(&self, tab_id: &str, node: NodeId, name: &str, value: &str) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_mut()?;
+        if doc.get(node).is_none() {
+            return Err(NeroError::NodeNotFound(node.0));
+        }
+        doc.set_attr(node, nero_core::intern_lower(name), value);
+        Ok(())
+    }
+
+    pub fn remove_node(&self, tab_id: &str, node: NodeId) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_mut()?;
+        doc.detach_node(node);
+        Ok(())
+    }
+
+    pub fn get_box_model(&self, tab_id: &str, node: NodeId) -> Result<BoxModel> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        t.ensure_hot(&profile)?;
+        let TabPayload::Hot { layout, .. } = &t.payload else {
+            unreachable!()
+        };
+        layout
+            .get(node)
+            .map(|b| b.box_model)
+            .ok_or(NeroError::NodeNotFound(node.0))
+    }
+
+    pub fn get_computed_style(&self, tab_id: &str, node: NodeId) -> Result<Vec<(String, String)>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        t.ensure_hot(&profile)?;
+        let TabPayload::Hot { styles, .. } = &t.payload else {
+            unreachable!()
+        };
+        styles
+            .get(node)
+            .map(|s| s.to_cdp_properties())
+            .ok_or(NeroError::NodeNotFound(node.0))
+    }
+
+    pub fn describe_dom_tree(&self, tab_id: &str, depth: i32) -> Result<serde_json::Value> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let url = t.url.clone();
+        let doc = t.doc_ref()?;
+        Ok(serialize_cdp_node(doc, doc.root(), &url, depth))
+    }
+
+    pub fn screenshot_png(&self, tab_id: &str) -> Result<Vec<u8>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let seq = self.tick_seq();
+        let png = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.screenshot_png(&profile)?
+        };
+        self.enforce_memory_budget();
+        Ok(png)
+    }
+
+    pub fn screenshot_svg(&self, tab_id: &str) -> Result<String> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let seq = self.tick_seq();
+        let svg = {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.screenshot_svg(&profile)?
+        };
+        self.enforce_memory_budget();
+        Ok(svg)
+    }
+
+    pub fn set_device_metrics(&self, tab_id: &str, width: u32, height: u32, dsf: f32, mobile: bool) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let base = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        let mut p = t.profile_override.clone().unwrap_or(base);
+        p.viewport.width = width.max(120);
+        p.viewport.height = height.max(120);
+        p.viewport.device_scale_factor = dsf.max(1.0);
+        p.viewport.is_mobile = mobile;
+        t.profile_override = Some(p);
+        t.demote_to_warm();
+        Ok(())
+    }
+
+    pub fn set_user_agent(&self, tab_id: &str, ua: String, accept_lang: Option<String>, platform: Option<String>) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let base = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        let mut p = t.profile_override.clone().unwrap_or(base);
+        p.user_agent = ua;
+        if let Some(al) = accept_lang {
+            p.accept_language = al;
+        }
+        if let Some(pl) = platform {
+            p.platform = pl;
+        }
+        t.profile_override = Some(p);
+        Ok(())
+    }
+
+    pub fn set_extra_headers(&self, tab_id: &str, headers: Vec<(String, String)>) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        tab_arc.lock().extra_headers = headers;
+        Ok(())
+    }
+
+    pub fn get_cookies(&self, tab_id: Option<&str>, urls: Option<&[String]>) -> Result<Vec<Cookie>> {
+        let ctx_id = if let Some(tid) = tab_id {
+            self.get_tab(tid)?.lock().context_id.clone()
+        } else {
+            "default".into()
+        };
+        Ok(self.get_context(&ctx_id)?.cookies.list(urls))
+    }
+
+    pub fn set_cookie(&self, tab_id: Option<&str>, cookie: Cookie) -> Result<()> {
+        let ctx_id = if let Some(tid) = tab_id {
+            self.get_tab(tid)?.lock().context_id.clone()
+        } else {
+            "default".into()
+        };
+        self.get_context(&ctx_id)?.cookies.set_cookie(cookie);
+        Ok(())
+    }
+
+    pub fn delete_cookies(&self, tab_id: Option<&str>, name: &str, domain: Option<&str>) -> Result<()> {
+        let ctx_id = if let Some(tid) = tab_id {
+            self.get_tab(tid)?.lock().context_id.clone()
+        } else {
+            "default".into()
+        };
+        self.get_context(&ctx_id)?.cookies.delete(name, domain);
+        Ok(())
+    }
+
+    pub fn clear_cookies(&self, tab_id: Option<&str>) -> Result<()> {
+        let ctx_id = if let Some(tid) = tab_id {
+            self.get_tab(tid)?.lock().context_id.clone()
+        } else {
+            "default".into()
+        };
+        self.get_context(&ctx_id)?.cookies.clear();
+        Ok(())
+    }
+
+    pub fn network_log(&self, tab_id: &str) -> Result<Vec<NetworkEntry>> {
+        Ok(self.get_tab(tab_id)?.lock().network_log.iter().cloned().collect())
+    }
+
+    pub fn console_log(&self, tab_id: &str) -> Result<Vec<ConsoleEntry>> {
+        Ok(self.get_tab(tab_id)?.lock().console_log.iter().cloned().collect())
+    }
+
+    pub fn last_response_body(&self, tab_id: &str) -> Result<String> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        if let Some(body) = &t.last_response_body {
+            return Ok(body.clone());
+        }
+        let doc = t.doc_ref()?;
+        Ok(doc.outer_html(doc.root()))
+    }
+
+    pub fn add_network_rule(&self, rule: ResourceRule) {
+        self.http.add_rule(rule);
+    }
+
+    pub fn freeze_tab(&self, tab_id: &str) -> Result<TabInfo> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        t.freeze();
+        Ok(t.info())
+    }
+
+    pub fn thaw_tab(&self, tab_id: &str) -> Result<TabInfo> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        t.thaw_to_warm()?;
+        Ok(t.info())
+    }
+
+    /// Freezes all tabs except the N most recently active tabs.
+    pub fn freeze_idle(&self, keep_active: usize) -> usize {
+        let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+        let mut ranked: Vec<(u64, Arc<Mutex<Tab>>)> = tabs
+            .into_iter()
+            .map(|t| {
+                let seq = t.lock().last_touched_seq;
+                (seq, t)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut frozen = 0usize;
+        for (_, tab) in ranked.into_iter().skip(keep_active) {
+            if tab.lock().freeze() {
+                frozen += 1;
+            }
+        }
+        frozen
+    }
+
+    /// Escalates a specific tab through the Hybrid Chromium Bridge and ingests the Blink-rendered DOM.
+    pub async fn escalate_tab(&self, tab_id: &str) -> Result<TabInfo> {
+        let bridge = self.bridge.as_ref().ok_or_else(|| {
+            NeroError::Bridge(
+                "no --chromium-bridge ws:// endpoint configured; running pure native Nero engine".into(),
+            )
+        })?;
+        let tab_arc = self.get_tab(tab_id)?;
+        let (url, ctx_id) = {
+            let t = tab_arc.lock();
+            (t.url.clone(), t.context_id.clone())
+        };
+        let ctx = self.get_context(&ctx_id)?;
+        let cookies = ctx.cookies.list(None);
+        let (_target_id, rendered_html) = bridge.escalate_and_render(&url, &cookies).await?;
+        let profile = ctx.profile.read().clone();
+        let info = {
+            let mut t = tab_arc.lock();
+            t.load_html(url, &rendered_html, Vec::new(), false, false, &profile, &ctx.cookies);
+            t.escalated = true;
+            t.info()
+        };
+        Ok(info)
+    }
+
+    pub fn set_budget_mb(&self, mb: usize) {
+        self.config.write().budget = MemoryBudget::with_max_mb(mb);
+        self.enforce_memory_budget();
+    }
+
+    /// Automatic 3-Tier Memory Budget Enforcer:
+    /// Keeps Hot tabs <= `max_hot_tabs`, Warm tabs <= `max_warm_tabs`, and aggressively
+    /// compresses LRU tabs via LZ4 whenever live RSS or accounted bytes cross watermarks.
+    pub fn enforce_memory_budget(&self) {
+        let budget = self.config.read().budget;
+        let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+        if tabs.is_empty() {
+            return;
+        }
+
+        let mut hot: Vec<(u64, Arc<Mutex<Tab>>)> = Vec::new();
+        let mut warm: Vec<(u64, Arc<Mutex<Tab>>)> = Vec::new();
+        let mut accounted = 0usize;
+
+        for t in tabs {
+            let guard = t.lock();
+            accounted += guard.memory_bytes();
+            match guard.tier() {
+                TabTier::Hot => hot.push((guard.last_touched_seq, Arc::clone(&t))),
+                TabTier::Warm => warm.push((guard.last_touched_seq, Arc::clone(&t))),
+                _ => {}
+            }
+        }
+
+        let sys_rss = SystemMemory::sample().rss_bytes;
+        let pressure = budget.classify(sys_rss.max(accounted));
+
+        let hot_limit = match pressure {
+            MemoryPressure::Normal => budget.max_hot_tabs,
+            MemoryPressure::Soft => budget.max_hot_tabs / 2,
+            MemoryPressure::Hard => 8,
+            MemoryPressure::Critical => 2,
+        };
+        let warm_limit = match pressure {
+            MemoryPressure::Normal => budget.max_warm_tabs,
+            MemoryPressure::Soft => budget.max_warm_tabs / 2,
+            MemoryPressure::Hard => 32,
+            MemoryPressure::Critical => 4,
+        };
+
+        // Demote oldest Hot tabs to Warm
+        if hot.len() > hot_limit {
+            hot.sort_by_key(|(seq, _)| *seq);
+            let excess = hot.len() - hot_limit;
+            for (seq, t) in hot.into_iter().take(excess) {
+                if t.lock().demote_to_warm() {
+                    warm.push((seq, t));
+                }
+            }
+        }
+
+        // Freeze oldest Warm tabs into ~4–12 KB LZ4 blocks
+        if warm.len() > warm_limit {
+            warm.sort_by_key(|(seq, _)| *seq);
+            let excess = warm.len() - warm_limit;
+            for (_, t) in warm.into_iter().take(excess) {
+                t.lock().freeze();
+            }
+        }
+    }
+
+    pub fn memory_report(&self) -> MemoryReport {
+        let budget = self.config.read().budget;
+        let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+
+        let mut hot = 0;
+        let mut warm = 0;
+        let mut frozen = 0;
+        let mut escalated = 0;
+        let mut bytes = 0;
+
+        for t in tabs {
+            let guard = t.lock();
+            bytes += guard.memory_bytes();
+            match guard.tier() {
+                TabTier::Hot => hot += 1,
+                TabTier::Warm => warm += 1,
+                TabTier::Frozen => frozen += 1,
+                TabTier::Escalated => escalated += 1,
+            }
+        }
+
+        MemoryReport::build(
+            &budget,
+            hot,
+            warm,
+            frozen,
+            escalated,
+            bytes,
+            SharedStylesheetCache::global().len(),
+            self.http.cache.len(),
+        )
+    }
+}
+
+fn serialize_cdp_node(
+    doc: &nero_dom::Document,
+    id: NodeId,
+    url: &str,
+    depth: i32,
+) -> serde_json::Value {
+    let n = doc.node(id);
+    let (node_type, node_name, local_name, node_value) = match n.kind {
+        nero_dom::NodeKind::Document => (9, "#document".to_string(), "".to_string(), "".to_string()),
+        nero_dom::NodeKind::Element => (
+            1,
+            n.tag.as_str().to_ascii_uppercase(),
+            n.tag.as_str().to_string(),
+            "".to_string(),
+        ),
+        nero_dom::NodeKind::Text => (3, "#text".to_string(), "".to_string(), doc.node_text(id).to_string()),
+        nero_dom::NodeKind::Comment => (8, "#comment".to_string(), "".to_string(), doc.node_text(id).to_string()),
+        nero_dom::NodeKind::Doctype => (10, doc.node_text(id).to_string(), "".to_string(), "".to_string()),
+    };
+
+    let mut attributes = Vec::new();
+    if n.kind == nero_dom::NodeKind::Element {
+        for (k, v) in doc.attrs_iter(id) {
+            attributes.push(k.as_str().to_string());
+            attributes.push(v.to_string());
+        }
+    }
+
+    let child_count = doc.children(id).count();
+    let children: Option<Vec<serde_json::Value>> = if depth != 0 {
+        let next_depth = if depth < 0 { -1 } else { depth - 1 };
+        Some(
+            doc.children(id)
+                .map(|c| serialize_cdp_node(doc, c, url, next_depth))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let mut obj = serde_json::json!({
+        "nodeId": id.0 + 1,
+        "backendNodeId": id.0,
+        "nodeType": node_type,
+        "nodeName": node_name,
+        "localName": local_name,
+        "nodeValue": node_value,
+        "childNodeCount": child_count,
+    });
+    if !attributes.is_empty() {
+        obj["attributes"] = serde_json::json!(attributes);
+    }
+    if n.kind == nero_dom::NodeKind::Document {
+        obj["documentURL"] = serde_json::json!(url);
+        obj["baseURL"] = serde_json::json!(url);
+    }
+    if let Some(ch) = children {
+        obj["children"] = serde_json::json!(ch);
+    }
+    obj
+}

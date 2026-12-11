@@ -1,0 +1,15 @@
+[package]
+name = "nero-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+nero-ax.workspace = true
+nero-core.workspace = true
+nero-fleet.workspace = true
+nero-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
