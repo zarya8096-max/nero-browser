@@ -690,6 +690,16 @@ impl Tab {
                 clear,
             } => {
                 let nid = self.resolve_target(&target, &profile)?;
+                {
+                    let doc = self.doc_ref()?;
+                    if doc.is_disabled(nid) || doc.is_inert(nid) {
+                        return Ok(ActionResult {
+                            ok: false,
+                            detail: format!("cannot type into disabled/inert target {target}"),
+                            navigate_to: None,
+                        });
+                    }
+                }
                 let doc = self.doc_mut()?;
                 doc.focus(nid);
                 let next_val = if clear {
@@ -730,9 +740,10 @@ impl Tab {
                     return Err(NeroError::RefNotFound("click requires target or (x, y)".into()));
                 };
 
-                let (tag, href, onclick, is_checkbox, is_submit) = {
+                let (tag, href, onclick, is_checkbox, is_radio, is_submit, blocked) = {
                     let doc = self.doc_ref()?;
                     let n = doc.node(nid);
+                    let blocked = doc.is_disabled(nid) || doc.is_inert(nid);
                     let href = doc.get_attr(nid, sym::HREF).map(|s| s.to_string()).or_else(|| {
                         doc.ancestors(nid)
                             .find(|&a| doc.node(a).tag == sym::A && doc.has_attr(a, sym::HREF))
@@ -740,12 +751,20 @@ impl Tab {
                     });
                     let onclick = doc.get_attr_str(nid, "onclick").map(|s| s.to_string());
                     let ty = doc.get_attr(nid, sym::TYPE).unwrap_or("");
-                    let is_cb = n.tag == sym::INPUT
-                        && (ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio"));
+                    let is_cb = n.tag == sym::INPUT && ty.eq_ignore_ascii_case("checkbox");
+                    let is_rad = n.tag == sym::INPUT && ty.eq_ignore_ascii_case("radio");
                     let is_sub = (n.tag == sym::BUTTON && !ty.eq_ignore_ascii_case("button"))
                         || (n.tag == sym::INPUT && ty.eq_ignore_ascii_case("submit"));
-                    (n.tag, href, onclick, is_cb, is_sub)
+                    (n.tag, href, onclick, is_cb, is_rad, is_sub, blocked)
                 };
+
+                if blocked {
+                    return Ok(ActionResult {
+                        ok: false,
+                        detail: format!("cannot click disabled/inert <{}> (node {})", tag.as_str(), nid.0),
+                        navigate_to: None,
+                    });
+                }
 
                 {
                     let doc = self.doc_mut()?;
@@ -753,6 +772,8 @@ impl Tab {
                     if is_checkbox {
                         let c = doc.is_checked(nid);
                         doc.set_checked(nid, !c);
+                    } else if is_radio {
+                        doc.select_radio(nid);
                     }
                 }
 

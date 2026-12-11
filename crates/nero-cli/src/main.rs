@@ -210,7 +210,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&art)?);
             } else {
-                println!("# {}\n", art.title);
+                if !art.markdown.starts_with(&format!("# {}", art.title)) {
+                    println!("# {}\n", art.title);
+                }
                 if let Some(by) = &art.byline {
                     println!("By: {by}");
                 }

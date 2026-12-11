@@ -83,8 +83,13 @@ impl LayoutTree {
         };
 
         if let Some(root) = doc.body().or_else(|| doc.document_element()) {
-            let avail_w = viewport.width as f32;
-            let height = tree.layout_node(doc, styles, root, 0.0, 0.0, avail_w, 0);
+            let vp_rect = BoxRect {
+                x: 0.0,
+                y: 0.0,
+                width: viewport.width as f32,
+                height: viewport.height as f32,
+            };
+            let height = tree.layout_node(doc, styles, root, 0.0, 0.0, vp_rect.width, vp_rect, 0);
             tree.document_height = height.max(viewport.height as f32);
         }
 
@@ -100,6 +105,7 @@ impl LayoutTree {
         x: f32,
         y: f32,
         avail_w: f32,
+        containing_block: BoxRect,
         depth: usize,
     ) -> f32 {
         if depth > 128 {
@@ -116,47 +122,105 @@ impl LayoutTree {
             return 0.0;
         }
 
-        let pos_x = match st.position {
-            Position::Absolute | Position::Fixed => st.left.unwrap_or(x),
-            _ => x + st.margin.left,
-        };
-        let pos_y = match st.position {
-            Position::Absolute | Position::Fixed => st.top.unwrap_or(y),
-            _ => y + st.margin.top,
-        };
-
         let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
         let pad_y = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom;
 
         // Intrinsic dimensions for replaced / form elements
         let (intrinsic_w, intrinsic_h) = intrinsic_size(doc, id, st);
 
-        let outer_w = st.width.unwrap_or_else(|| {
-            if let Some(iw) = intrinsic_w {
-                iw
-            } else if matches!(st.display, Display::Inline | Display::InlineBlock) {
-                let text = doc.inner_text(id);
-                ((text.chars().count() as f32 * st.font_size * 0.56) + pad_x)
-                    .clamp(24.0, avail_w.max(24.0))
-            } else {
-                (avail_w - st.margin.left - st.margin.right).max(0.0)
+        let mut outer_w = if let Some(w) = st.width {
+            if st.box_sizing_border_box { w } else { w + pad_x }
+        } else if let Some(iw) = intrinsic_w {
+            iw
+        } else if matches!(st.display, Display::Inline | Display::InlineBlock) {
+            let text = doc.inner_text(id);
+            ((text.chars().count() as f32 * st.font_size * 0.56) + pad_x)
+                .clamp(24.0, avail_w.max(24.0))
+        } else {
+            (avail_w - st.margin.left - st.margin.right).max(0.0)
+        };
+
+        if let Some(min_w) = st.min_width {
+            outer_w = outer_w.max(if st.box_sizing_border_box { min_w } else { min_w + pad_x });
+        }
+        if let Some(max_w) = st.max_width {
+            outer_w = outer_w.min(if st.box_sizing_border_box { max_w } else { max_w + pad_x });
+        }
+
+        let vp_w = self.viewport.width as f32;
+        let vp_h = self.viewport.height as f32;
+
+        let pos_x = match st.position {
+            Position::Fixed => {
+                if let Some(l) = st.left {
+                    l
+                } else if let Some(r) = st.right {
+                    (vp_w - outer_w - r).max(0.0)
+                } else {
+                    x
+                }
             }
-        });
+            Position::Absolute => {
+                if let Some(l) = st.left {
+                    containing_block.x + l
+                } else if let Some(r) = st.right {
+                    containing_block.x + (containing_block.width - outer_w - r).max(0.0)
+                } else {
+                    x + st.margin.left
+                }
+            }
+            Position::Relative => x + st.margin.left + st.left.unwrap_or(0.0) - st.right.unwrap_or(0.0),
+            _ => x + st.margin.left,
+        };
+        let pos_y = match st.position {
+            Position::Fixed => {
+                if let Some(t) = st.top {
+                    t
+                } else if let Some(b) = st.bottom {
+                    (vp_h - st.height.unwrap_or(40.0) - b).max(0.0)
+                } else {
+                    y
+                }
+            }
+            Position::Absolute => {
+                if let Some(t) = st.top {
+                    containing_block.y + t
+                } else if let Some(b) = st.bottom {
+                    containing_block.y + (containing_block.height - st.height.unwrap_or(40.0) - b).max(0.0)
+                } else {
+                    y + st.margin.top
+                }
+            }
+            Position::Relative => y + st.margin.top + st.top.unwrap_or(0.0) - st.bottom.unwrap_or(0.0),
+            _ => y + st.margin.top,
+        };
 
         let inner_x = pos_x + st.border_width.left + st.padding.left;
         let inner_y = pos_y + st.border_width.top + st.padding.top;
         let inner_w = (outer_w - pad_x).max(0.0);
 
+        let child_cb = if st.position != Position::Static {
+            BoxRect {
+                x: pos_x,
+                y: pos_y,
+                width: outer_w,
+                height: st.height.unwrap_or(containing_block.height),
+            }
+        } else {
+            containing_block
+        };
+
         let mut cursor_x = inner_x;
         let mut cursor_y = inner_y;
         let mut row_h = 0.0f32;
-        let is_flex_row = st.display == Display::Flex && st.flex_row;
+        let is_horizontal_row = (st.display == Display::Flex && st.flex_row)
+            || st.display == Display::TableRow;
+        let is_grid = st.display == Display::Grid && st.grid_columns > 1;
 
-        // Reserve space in paint order before children so parent paints behind children
         self.paint_order.push(id);
 
         let elem_children: Vec<NodeId> = doc.children(id).collect();
-        let flex_child_count = if is_flex_row {
+        let row_child_count = if is_horizontal_row {
             elem_children
                 .iter()
                 .filter(|&&c| {
@@ -171,6 +235,10 @@ impl LayoutTree {
         } else {
             1
         };
+
+        let mut grid_col_idx = 0usize;
+        let grid_cols = st.grid_columns.max(1) as usize;
+        let gap = st.gap;
 
         for child in elem_children {
             let cn = doc.node(child);
@@ -192,10 +260,21 @@ impl LayoutTree {
                     if cst.display == Display::None {
                         continue;
                     }
-                    if is_flex_row {
-                        let slot_w = inner_w / flex_child_count as f32;
-                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, slot_w, depth + 1);
-                        cursor_x += slot_w;
+                    if is_grid {
+                        let col_w = ((inner_w - gap * (grid_cols.saturating_sub(1)) as f32) / grid_cols as f32).max(16.0);
+                        let cx = inner_x + (grid_col_idx as f32) * (col_w + gap);
+                        let ch = self.layout_node(doc, styles, child, cx, cursor_y, col_w, child_cb, depth + 1);
+                        row_h = row_h.max(ch);
+                        grid_col_idx += 1;
+                        if grid_col_idx >= grid_cols {
+                            grid_col_idx = 0;
+                            cursor_y += row_h + gap;
+                            row_h = 0.0;
+                        }
+                    } else if is_horizontal_row {
+                        let slot_w = ((inner_w - gap * (row_child_count.saturating_sub(1)) as f32) / row_child_count as f32).max(16.0);
+                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, slot_w, child_cb, depth + 1);
+                        cursor_x += slot_w + gap;
                         row_h = row_h.max(ch);
                     } else if matches!(cst.display, Display::Inline | Display::InlineBlock) {
                         let est_w = cst.width.unwrap_or_else(|| {
@@ -211,7 +290,7 @@ impl LayoutTree {
                             cursor_y += row_h.max(st.line_height);
                             row_h = 0.0;
                         }
-                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, inner_w, depth + 1);
+                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, inner_w, child_cb, depth + 1);
                         let actual_w = self.boxes.get(&child).map(|b| b.rect.width).unwrap_or(est_w);
                         cursor_x += actual_w + 6.0;
                         row_h = row_h.max(ch);
@@ -221,9 +300,9 @@ impl LayoutTree {
                             cursor_x = inner_x;
                             row_h = 0.0;
                         }
-                        let ch = self.layout_node(doc, styles, child, inner_x, cursor_y, inner_w, depth + 1);
+                        let ch = self.layout_node(doc, styles, child, inner_x, cursor_y, inner_w, child_cb, depth + 1);
                         if !matches!(cst.position, Position::Absolute | Position::Fixed) {
-                            cursor_y += ch;
+                            cursor_y += ch + if st.display == Display::Flex { gap } else { 0.0 };
                         }
                     }
                 }
@@ -236,7 +315,17 @@ impl LayoutTree {
         }
 
         let content_h = (cursor_y - inner_y).max(intrinsic_h.unwrap_or(0.0));
-        let outer_h = st.height.unwrap_or(content_h + pad_y).max(intrinsic_h.unwrap_or(0.0));
+        let mut outer_h = if let Some(h) = st.height {
+            if st.box_sizing_border_box { h } else { h + pad_y }
+        } else {
+            (content_h + pad_y).max(intrinsic_h.unwrap_or(0.0))
+        };
+        if let Some(min_h) = st.min_height {
+            outer_h = outer_h.max(if st.box_sizing_border_box { min_h } else { min_h + pad_y });
+        }
+        if let Some(max_h) = st.max_height {
+            outer_h = outer_h.min(if st.box_sizing_border_box { max_h } else { max_h + pad_y });
+        }
 
         let border = BoxRect {
             x: pos_x,
@@ -264,6 +353,7 @@ impl LayoutTree {
         };
 
         let visible = st.visibility == Visibility::Visible
+            && !st.visually_hidden
             && st.opacity > 0.01
             && outer_w > 0.0
             && outer_h > 0.0;

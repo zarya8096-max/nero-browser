@@ -86,9 +86,16 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub min_height: Option<f32>,
+    pub max_height: Option<f32>,
+    pub box_sizing_border_box: bool,
     pub margin: Edges,
     pub padding: Edges,
     pub border_width: Edges,
+    pub gap: f32,
+    pub grid_columns: u16,
     pub font_size: f32,
     pub font_weight: u16,
     pub line_height: f32,
@@ -98,9 +105,16 @@ pub struct ComputedStyle {
     pub flex_row: bool,
     pub top: Option<f32>,
     pub left: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
     pub pointer_events_none: bool,
     pub cursor: String,
     pub overflow_hidden: bool,
+    /// True when clipped to zero area (e.g. Tailwind `.sr-only`): visually hidden, yet kept in AXTree.
+    pub visually_hidden: bool,
+    /// Inherited CSS custom properties (`--foo`), heap-allocated only when declared.
+    #[serde(skip)]
+    pub custom_props: Option<Box<HashMap<String, String>>>,
 }
 
 impl Default for ComputedStyle {
@@ -112,9 +126,16 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             width: None,
             height: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            box_sizing_border_box: false,
             margin: Edges::default(),
             padding: Edges::default(),
             border_width: Edges::default(),
+            gap: 0.0,
+            grid_columns: 1,
             font_size: 16.0,
             font_weight: 400,
             line_height: 22.0,
@@ -124,9 +145,13 @@ impl Default for ComputedStyle {
             flex_row: true,
             top: None,
             left: None,
+            right: None,
+            bottom: None,
             pointer_events_none: false,
             cursor: "auto".into(),
             overflow_hidden: false,
+            visually_hidden: false,
+            custom_props: None,
         }
     }
 }
@@ -139,6 +164,10 @@ impl ComputedStyle {
             ("visibility".into(), format!("{:?}", self.visibility).to_ascii_lowercase()),
             ("position".into(), format!("{:?}", self.position).to_ascii_lowercase()),
             ("opacity".into(), format!("{}", self.opacity)),
+            (
+                "box-sizing".into(),
+                if self.box_sizing_border_box { "border-box" } else { "content-box" }.into(),
+            ),
             ("font-size".into(), format!("{}px", self.font_size)),
             ("font-weight".into(), format!("{}", self.font_weight)),
             ("line-height".into(), format!("{}px", self.line_height)),
@@ -273,8 +302,16 @@ impl StyleEngine {
             }
             matched.sort_by_key(|(spec, ord, decl)| (decl.important, *spec, *ord));
 
-            for (_, _, decl) in matched {
-                apply_declaration(&mut st, decl, viewport);
+            // Pass 1: apply CSS custom properties (--*) first so `var(...)` resolves accurately
+            for (_, _, decl) in &matched {
+                if decl.property.starts_with("--") {
+                    apply_declaration(&mut st, decl, viewport);
+                }
+            }
+            for (_, _, decl) in &matched {
+                if !decl.property.starts_with("--") {
+                    apply_declaration(&mut st, decl, viewport);
+                }
             }
 
             // Inline `style="..."` attribute overrides normal author rules
@@ -282,7 +319,14 @@ impl StyleEngine {
                 let mut decls = parse_inline_style(inline);
                 decls.sort_by_key(|d| d.important);
                 for decl in &decls {
-                    apply_declaration(&mut st, decl, viewport);
+                    if decl.property.starts_with("--") {
+                        apply_declaration(&mut st, decl, viewport);
+                    }
+                }
+                for decl in &decls {
+                    if !decl.property.starts_with("--") {
+                        apply_declaration(&mut st, decl, viewport);
+                    }
                 }
             }
 
@@ -332,6 +376,7 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
         st.line_height = p.line_height;
         st.visibility = p.visibility;
         st.cursor = p.cursor.clone();
+        st.custom_props = p.custom_props.clone();
     }
 
     // Blink/Chromium default html.css user-agent styles
@@ -436,14 +481,23 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
 }
 
 fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
-    let v = decl.value.trim().to_ascii_lowercase();
+    if decl.property.starts_with("--") {
+        let map = st
+            .custom_props
+            .get_or_insert_with(|| Box::new(HashMap::with_capacity(4)));
+        map.insert(decl.property.clone(), decl.value.trim().to_string());
+        return;
+    }
+
+    let resolved = resolve_css_vars(decl.value.trim(), st.custom_props.as_deref(), 0);
+    let v = resolved.trim().to_ascii_lowercase();
     match decl.property.as_str() {
         "display" => {
             st.display = match v.as_str() {
                 "none" => Display::None,
                 "block" | "flow-root" => Display::Block,
                 "inline" => Display::Inline,
-                "inline-block" | "inline-flex" => Display::InlineBlock,
+                "inline-block" | "inline-flex" | "inline-grid" => Display::InlineBlock,
                 "flex" => Display::Flex,
                 "grid" => Display::Grid,
                 "table" => Display::Table,
@@ -471,17 +525,34 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
                 _ => st.position,
             };
         }
+        "box-sizing" => {
+            st.box_sizing_border_box = v == "border-box";
+        }
         "opacity" => {
             if let Ok(o) = v.parse::<f32>() {
                 st.opacity = o.clamp(0.0, 1.0);
             }
         }
-        "width" => st.width = parse_length(&v, vp.width as f32, st.font_size),
-        "height" => st.height = parse_length(&v, vp.height as f32, st.font_size),
-        "top" => st.top = parse_length(&v, vp.height as f32, st.font_size),
-        "left" => st.left = parse_length(&v, vp.width as f32, st.font_size),
+        "width" => st.width = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size),
+        "height" => st.height = parse_length(&v, vp.height as f32, vp.height as f32, st.font_size),
+        "min-width" => st.min_width = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size),
+        "max-width" => st.max_width = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size),
+        "min-height" => st.min_height = parse_length(&v, vp.height as f32, vp.height as f32, st.font_size),
+        "max-height" => st.max_height = parse_length(&v, vp.height as f32, vp.height as f32, st.font_size),
+        "top" => st.top = parse_length(&v, vp.height as f32, vp.height as f32, st.font_size),
+        "bottom" => st.bottom = parse_length(&v, vp.height as f32, vp.height as f32, st.font_size),
+        "left" => st.left = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size),
+        "right" => st.right = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size),
+        "gap" | "grid-gap" | "column-gap" | "row-gap" => {
+            if let Some(g) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) {
+                st.gap = g.max(0.0);
+            }
+        }
+        "grid-template-columns" => {
+            st.grid_columns = parse_grid_col_count(&v);
+        }
         "font-size" => {
-            if let Some(px) = parse_length(&v, 16.0, st.font_size) {
+            if let Some(px) = parse_length(&v, 16.0, vp.height as f32, st.font_size) {
                 st.font_size = px.clamp(6.0, 144.0);
                 st.line_height = st.font_size * 1.35;
             }
@@ -495,13 +566,33 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
             };
         }
         "margin" => {
-            if let Some(e) = parse_edges(&v, vp.width as f32, st.font_size) {
+            if let Some(e) = parse_edges(&v, vp.width as f32, vp.height as f32, st.font_size) {
                 st.margin = e;
             }
         }
+        "margin-top" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.margin.top = x; },
+        "margin-right" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.margin.right = x; },
+        "margin-bottom" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.margin.bottom = x; },
+        "margin-left" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.margin.left = x; },
         "padding" => {
-            if let Some(e) = parse_edges(&v, vp.width as f32, st.font_size) {
+            if let Some(e) = parse_edges(&v, vp.width as f32, vp.height as f32, st.font_size) {
                 st.padding = e;
+            }
+        }
+        "padding-top" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.padding.top = x; },
+        "padding-right" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.padding.right = x; },
+        "padding-bottom" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.padding.bottom = x; },
+        "padding-left" => if let Some(x) = parse_length(&v, vp.width as f32, vp.height as f32, st.font_size) { st.padding.left = x; },
+        "border-width" => {
+            if let Some(e) = parse_edges(&v, vp.width as f32, vp.height as f32, st.font_size) {
+                st.border_width = e;
+            }
+        }
+        "border" => {
+            if let Some(tok) = v.split_ascii_whitespace().next() {
+                if let Some(bw) = parse_length(tok, vp.width as f32, vp.height as f32, st.font_size) {
+                    st.border_width = Edges { top: bw, right: bw, bottom: bw, left: bw };
+                }
             }
         }
         "color" => {
@@ -531,16 +622,93 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
         "overflow" => {
             st.overflow_hidden = v == "hidden" || v == "clip";
         }
+        "clip"
+            if v.contains("rect(0")
+                && (v.contains("0, 0, 0")
+                    || v.contains("0px, 0px, 0px")
+                    || v.contains("0 0 0")) =>
+        {
+            st.visually_hidden = true;
+        }
+        "clip-path" if v.contains("inset(50%)") || v.contains("inset(100%)") => {
+            st.visually_hidden = true;
+        }
         _ => {}
     }
 }
 
-fn parse_length(v: &str, basis: f32, font_size: f32) -> Option<f32> {
+fn resolve_css_vars(raw: &str, vars: Option<&HashMap<String, String>>, depth: usize) -> String {
+    if depth > 6 || !raw.contains("var(") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("var(") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 4..];
+        let mut pdepth = 1i32;
+        let mut end = after.len();
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '(' => pdepth += 1,
+                ')' => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &after[..end];
+        let (var_name, fallback) = match inner.split_once(',') {
+            Some((n, fb)) => (n.trim(), Some(fb.trim())),
+            None => (inner.trim(), None),
+        };
+        if let Some(val) = vars.and_then(|m| m.get(var_name)) {
+            out.push_str(&resolve_css_vars(val, vars, depth + 1));
+        } else if let Some(fb) = fallback {
+            out.push_str(&resolve_css_vars(fb, vars, depth + 1));
+        }
+        rest = if end < after.len() { &after[end + 1..] } else { "" };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_grid_col_count(v: &str) -> u16 {
+    if let Some(rest) = v.strip_prefix("repeat(") {
+        if let Some((cnt, _)) = rest.split_once(',') {
+            if let Ok(n) = cnt.trim().parse::<u16>() {
+                return n.clamp(1, 24);
+            }
+        }
+    }
+    let tracks = v.split_ascii_whitespace().count();
+    (tracks as u16).clamp(1, 24)
+}
+
+fn parse_length(v: &str, basis_w: f32, basis_h: f32, font_size: f32) -> Option<f32> {
+    let v = v.trim();
     if v == "0" {
         return Some(0.0);
     }
-    if v == "auto" {
+    if v == "auto" || v == "none" {
         return None;
+    }
+    // Evaluate simple `calc(A + B)` or `calc(A - B)`
+    if let Some(inner) = v.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+        if let Some((lhs, rhs)) = inner.split_once(" - ") {
+            let a = parse_length(lhs, basis_w, basis_h, font_size)?;
+            let b = parse_length(rhs, basis_w, basis_h, font_size)?;
+            return Some(a - b);
+        }
+        if let Some((lhs, rhs)) = inner.split_once(" + ") {
+            let a = parse_length(lhs, basis_w, basis_h, font_size)?;
+            let b = parse_length(rhs, basis_w, basis_h, font_size)?;
+            return Some(a + b);
+        }
     }
     if let Some(px) = v.strip_suffix("px") {
         return px.trim().parse().ok();
@@ -552,18 +720,21 @@ fn parse_length(v: &str, basis: f32, font_size: f32) -> Option<f32> {
         return em.trim().parse::<f32>().ok().map(|n| n * font_size);
     }
     if let Some(pct) = v.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().map(|n| basis * (n / 100.0));
+        return pct.trim().parse::<f32>().ok().map(|n| basis_w * (n / 100.0));
     }
     if let Some(vw) = v.strip_suffix("vw") {
-        return vw.trim().parse::<f32>().ok().map(|n| basis * (n / 100.0));
+        return vw.trim().parse::<f32>().ok().map(|n| basis_w * (n / 100.0));
+    }
+    if let Some(vh) = v.strip_suffix("vh") {
+        return vh.trim().parse::<f32>().ok().map(|n| basis_h * (n / 100.0));
     }
     v.parse().ok()
 }
 
-fn parse_edges(v: &str, basis: f32, font_size: f32) -> Option<Edges> {
+fn parse_edges(v: &str, basis_w: f32, basis_h: f32, font_size: f32) -> Option<Edges> {
     let vals: Vec<f32> = v
         .split_ascii_whitespace()
-        .filter_map(|t| parse_length(t, basis, font_size))
+        .filter_map(|t| parse_length(t, basis_w, basis_h, font_size))
         .collect();
     match vals.as_slice() {
         [a] => Some(Edges { top: *a, right: *a, bottom: *a, left: *a }),
@@ -604,6 +775,22 @@ pub fn parse_color(v: &str) -> Option<Color> {
             });
         }
     }
+    if let Some(inner) = trimmed
+        .strip_prefix("hsla(")
+        .or_else(|| trimmed.strip_prefix("hsl("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let nums: Vec<f32> = inner
+            .split([',', '/', ' '])
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.trim().trim_end_matches('%').trim_end_matches("deg").parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            let (r, g, b) = hsl_to_rgb(nums[0], nums[1] / 100.0, nums[2] / 100.0);
+            let a = if nums.len() >= 4 { (nums[3].clamp(0.0, 1.0) * 255.0).round() as u8 } else { 255 };
+            return Some(Color { r, g, b, a });
+        }
+    }
     let tok = trimmed.split_ascii_whitespace().next()?;
     if let Some(hex) = tok.strip_prefix('#') {
         return match hex.len() {
@@ -613,11 +800,25 @@ pub fn parse_color(v: &str) -> Option<Color> {
                 let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
                 Some(Color { r, g, b, a: 255 })
             }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some(Color { r, g, b, a })
+            }
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
                 let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
                 let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
                 Some(Color { r, g, b, a: 255 })
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(Color { r, g, b, a })
             }
             _ => None,
         };
@@ -628,8 +829,37 @@ pub fn parse_color(v: &str) -> Option<Color> {
         "red" => Some(Color { r: 220, g: 38, b: 38, a: 255 }),
         "green" => Some(Color { r: 22, g: 163, b: 74, a: 255 }),
         "blue" => Some(Color { r: 37, g: 99, b: 235, a: 255 }),
+        "yellow" => Some(Color { r: 234, g: 179, b: 8, a: 255 }),
+        "orange" => Some(Color { r: 249, g: 115, b: 22, a: 255 }),
+        "purple" => Some(Color { r: 147, g: 51, b: 234, a: 255 }),
+        "cyan" | "aqua" => Some(Color { r: 6, g: 182, b: 212, a: 255 }),
+        "navy" => Some(Color { r: 0, g: 0, b: 128, a: 255 }),
+        "teal" => Some(Color { r: 0, g: 128, b: 128, a: 255 }),
+        "silver" => Some(Color { r: 192, g: 192, b: 192, a: 255 }),
         "gray" | "grey" => Some(Color { r: 107, g: 114, b: 128, a: 255 }),
         "transparent" => Some(Color::TRANSPARENT),
         _ => None,
     }
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r1 + m) * 255.0).round() as u8,
+        ((g1 + m) * 255.0).round() as u8,
+        ((b1 + m) * 255.0).round() as u8,
+    )
 }

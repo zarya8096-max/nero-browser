@@ -298,10 +298,33 @@ impl BrowserFleet {
         headers.extend(tab_extra);
 
         let req = FetchRequest::get(url);
-        let resp = self
+        let mut resp = self
             .http
             .fetch(&req, &profile, &ctx.cookies, &headers)
             .await?;
+
+        // Follow instant `<meta http-equiv="refresh" content="0;url=...">` redirects like Chromium
+        for _ in 0..3 {
+            let html_probe = resp.text();
+            if let Some(next_href) = detect_meta_refresh(&html_probe) {
+                if let Ok(base) = url::Url::parse(&resp.final_url) {
+                    if let Ok(resolved) = base.join(&next_href) {
+                        if resolved.as_str() != resp.final_url {
+                            let next_req = FetchRequest::get(resolved.as_str());
+                            if let Ok(next_resp) = self
+                                .http
+                                .fetch(&next_req, &profile, &ctx.cookies, &headers)
+                                .await
+                            {
+                                resp = next_resp;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
 
         let html = resp.text();
         let req_id = format!("req-{}", self.req_counter.fetch_add(1, Ordering::Relaxed));
@@ -1070,6 +1093,40 @@ impl BrowserFleet {
             self.http.cache.len(),
         )
     }
+}
+
+fn detect_meta_refresh(html: &str) -> Option<String> {
+    let mut end = html.len().min(4096);
+    while end > 0 && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head_slice = &html[..end];
+    let doc = parse_html(head_slice);
+    for id in doc.descendants(doc.root()) {
+        let n = doc.node(id);
+        if n.kind == nero_dom::NodeKind::Element
+            && n.tag == nero_core::sym::META
+            && doc
+                .get_attr_str(id, "http-equiv")
+                .map(|v| v.eq_ignore_ascii_case("refresh"))
+                .unwrap_or(false)
+        {
+            if let Some(content) = doc.get_attr(id, nero_core::sym::CONTENT) {
+                let lower = content.to_ascii_lowercase();
+                if let Some(idx) = lower.find("url=") {
+                    let delay_part = content[..idx].trim().trim_end_matches(';').trim();
+                    let delay: f32 = delay_part.parse().unwrap_or(0.0);
+                    if delay <= 5.0 {
+                        let target = content[idx + 4..].trim().trim_matches(['\'', '"']);
+                        if !target.is_empty() {
+                            return Some(target.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn serialize_cdp_node(

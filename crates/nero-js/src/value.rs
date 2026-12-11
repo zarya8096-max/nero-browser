@@ -16,6 +16,9 @@ pub enum JsValue {
     String(String),
     Array(Rc<RefCell<Vec<JsValue>>>),
     Object(Rc<RefCell<HashMap<String, JsValue>>>),
+    Map(Rc<RefCell<HashMap<String, JsValue>>>),
+    Set(Rc<RefCell<Vec<JsValue>>>),
+    Promise(Box<JsValue>),
     DomNode(NodeId),
     HostObject(HostKind),
     Function(Rc<JsFunction>),
@@ -39,6 +42,7 @@ pub enum HostKind {
     ObjectCtor,
     ArrayCtor,
     DateCtor,
+    PromiseCtor,
     ClassList(NodeId),
 }
 
@@ -145,7 +149,11 @@ impl JsValue {
                 .map(|v| v.to_js_string())
                 .collect::<Vec<_>>()
                 .join(","),
-            JsValue::Object(_) | JsValue::HostObject(_) => "[object Object]".into(),
+            JsValue::Object(_)
+            | JsValue::Map(_)
+            | JsValue::Set(_)
+            | JsValue::Promise(_)
+            | JsValue::HostObject(_) => "[object Object]".into(),
             JsValue::DomNode(id) => format!("[object Element#{:?}]", id.0),
             JsValue::Function(_) | JsValue::NativeFn(_) => "[Function]".into(),
         }
@@ -154,7 +162,14 @@ impl JsValue {
     pub fn type_of(&self) -> &'static str {
         match self {
             JsValue::Undefined => "undefined",
-            JsValue::Null | JsValue::Array(_) | JsValue::Object(_) | JsValue::DomNode(_) | JsValue::HostObject(_) => "object",
+            JsValue::Null
+            | JsValue::Array(_)
+            | JsValue::Object(_)
+            | JsValue::Map(_)
+            | JsValue::Set(_)
+            | JsValue::Promise(_)
+            | JsValue::DomNode(_)
+            | JsValue::HostObject(_) => "object",
             JsValue::Bool(_) => "boolean",
             JsValue::Number(_) => "number",
             JsValue::String(_) => "string",
@@ -202,9 +217,15 @@ impl JsValue {
         match self {
             JsValue::Undefined | JsValue::Null => JsonValue::Null,
             JsValue::Bool(b) => JsonValue::Bool(*b),
-            JsValue::Number(n) => serde_json::Number::from_f64(*n)
-                .map(JsonValue::Number)
-                .unwrap_or(JsonValue::Null),
+            JsValue::Number(n) => {
+                if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+                    JsonValue::Number((*n as i64).into())
+                } else {
+                    serde_json::Number::from_f64(*n)
+                        .map(JsonValue::Number)
+                        .unwrap_or(JsonValue::Null)
+                }
+            }
             JsValue::String(s) => JsonValue::String(s.clone()),
             JsValue::Array(arr) => JsonValue::Array(
                 arr.borrow()
@@ -221,6 +242,20 @@ impl JsValue {
                 }
                 JsonValue::Object(m)
             }
+            JsValue::Map(m) => {
+                let mut out = Map::new();
+                for (k, v) in m.borrow().iter() {
+                    out.insert(k.clone(), v.to_json_depth(depth + 1));
+                }
+                JsonValue::Object(out)
+            }
+            JsValue::Set(s) => JsonValue::Array(
+                s.borrow()
+                    .iter()
+                    .map(|v| v.to_json_depth(depth + 1))
+                    .collect(),
+            ),
+            JsValue::Promise(inner) => inner.to_json_depth(depth + 1),
             JsValue::DomNode(id) => serde_json::json!({ "__domNodeId": id.0 }),
             JsValue::HostObject(k) => JsonValue::String(format!("[HostObject {k:?}]")),
             JsValue::Function(_) | JsValue::NativeFn(_) => JsonValue::Null,

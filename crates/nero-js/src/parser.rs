@@ -1,4 +1,4 @@
-use crate::ast::{AssignOp, BinOp, Expr, Stmt, UnaryOp, UpdateOp};
+use crate::ast::{AssignOp, BinOp, Expr, ObjEntry, Stmt, UnaryOp, UpdateOp};
 use crate::lexer::{tokenize, Token};
 use nero_core::{NeroError, Result};
 
@@ -75,7 +75,9 @@ impl Parser {
             Token::Var | Token::Let | Token::Const => self.parse_var_decl(true),
             Token::Function => self.parse_fn_decl(),
             Token::If => self.parse_if(),
+            Token::Do => self.parse_do_while(),
             Token::While => self.parse_while(),
+            Token::Switch => self.parse_switch(),
             Token::For => self.parse_for(),
             Token::Return => {
                 self.bump();
@@ -124,6 +126,53 @@ impl Parser {
 
     fn parse_var_decl(&mut self, consume_semi: bool) -> Result<Stmt> {
         self.bump(); // var/let/const
+        // Object destructuring: `const { a, b: alias } = expr`
+        if self.eat(&Token::LBrace) {
+            let mut fields = Vec::new();
+            while !matches!(self.peek(), Token::RBrace | Token::Eof) {
+                let key = self.bump_prop_name()?;
+                let local = if self.eat(&Token::Colon) {
+                    self.bump_prop_name()?
+                } else {
+                    key.clone()
+                };
+                if self.eat(&Token::Eq) {
+                    let _default = self.parse_assign()?;
+                }
+                fields.push((key, local));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RBrace)?;
+            self.expect(&Token::Eq)?;
+            let init = self.parse_expr()?;
+            if consume_semi {
+                self.eat_semi();
+            }
+            return Ok(Stmt::DestructureObj { fields, init });
+        }
+        // Array destructuring: `const [x, y] = expr`
+        if self.eat(&Token::LBracket) {
+            let mut names = Vec::new();
+            while !matches!(self.peek(), Token::RBracket | Token::Eof) {
+                self.eat(&Token::Spread);
+                if let Token::Ident(n) = self.bump() {
+                    names.push(n);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RBracket)?;
+            self.expect(&Token::Eq)?;
+            let init = self.parse_expr()?;
+            if consume_semi {
+                self.eat_semi();
+            }
+            return Ok(Stmt::DestructureArr { names, init });
+        }
+
         let mut decls = Vec::new();
         loop {
             let name = match self.bump() {
@@ -206,6 +255,48 @@ impl Parser {
             then_branch,
             else_branch,
         })
+    }
+
+    fn parse_do_while(&mut self) -> Result<Stmt> {
+        self.bump(); // do
+        let body = Box::new(self.parse_stmt()?);
+        self.expect(&Token::While)?;
+        self.expect(&Token::LParen)?;
+        let cond = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        self.eat_semi();
+        Ok(Stmt::DoWhile { body, cond })
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt> {
+        self.bump(); // switch
+        self.expect(&Token::LParen)?;
+        let disc = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        self.expect(&Token::LBrace)?;
+        let mut cases = Vec::new();
+        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
+            let test = if self.eat(&Token::Case) {
+                let e = self.parse_expr()?;
+                self.expect(&Token::Colon)?;
+                Some(e)
+            } else if self.eat(&Token::Default) {
+                self.expect(&Token::Colon)?;
+                None
+            } else {
+                break;
+            };
+            let mut body = Vec::new();
+            while !matches!(
+                self.peek(),
+                Token::Case | Token::Default | Token::RBrace | Token::Eof
+            ) {
+                body.push(self.parse_stmt()?);
+            }
+            cases.push((test, body));
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(Stmt::Switch { disc, cases })
     }
 
     fn parse_while(&mut self) -> Result<Stmt> {
@@ -507,7 +598,7 @@ impl Parser {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_power()?;
         loop {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
@@ -516,12 +607,25 @@ impl Parser {
                 _ => break,
             };
             self.bump();
-            let right = self.parse_unary()?;
+            let right = self.parse_power()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
+        }
+        Ok(left)
+    }
+
+    fn parse_power(&mut self) -> Result<Expr> {
+        let left = self.parse_unary()?;
+        if self.eat(&Token::StarStar) {
+            let right = self.parse_power()?;
+            return Ok(Expr::Binary {
+                op: BinOp::Pow,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
         }
         Ok(left)
     }
@@ -560,6 +664,13 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Unary {
                     op: UnaryOp::Void,
+                    expr: Box::new(self.parse_unary()?),
+                })
+            }
+            Token::Delete => {
+                self.bump();
+                Ok(Expr::Unary {
+                    op: UnaryOp::Delete,
                     expr: Box::new(self.parse_unary()?),
                 })
             }
@@ -671,8 +782,9 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut args = Vec::new();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
-            self.eat(&Token::Spread);
-            args.push(self.parse_assign()?);
+            let is_spread = self.eat(&Token::Spread);
+            let e = self.parse_assign()?;
+            args.push(if is_spread { Expr::Spread(Box::new(e)) } else { e });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -699,8 +811,9 @@ impl Parser {
             Token::LBracket => {
                 let mut elems = Vec::new();
                 while !matches!(self.peek(), Token::RBracket | Token::Eof) {
-                    self.eat(&Token::Spread);
-                    elems.push(self.parse_assign()?);
+                    let is_spread = self.eat(&Token::Spread);
+                    let e = self.parse_assign()?;
+                    elems.push(if is_spread { Expr::Spread(Box::new(e)) } else { e });
                     if !self.eat(&Token::Comma) {
                         break;
                     }
@@ -711,29 +824,39 @@ impl Parser {
             Token::LBrace => {
                 let mut props = Vec::new();
                 while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-                    let key = match self.bump() {
-                        Token::Ident(k) | Token::String(k) => k,
-                        Token::Number(n) => n.to_string(),
-                        other => {
-                            return Err(NeroError::JavaScript(format!(
-                                "invalid object key: {other:?}"
-                            )))
-                        }
-                    };
-                    let val = if self.eat(&Token::Colon) {
-                        self.parse_assign()?
-                    } else if matches!(self.peek(), Token::LParen) {
-                        let params = self.parse_params()?;
-                        let body = self.parse_block()?;
-                        Expr::Function {
-                            name: Some(key.clone()),
-                            params,
-                            body,
-                        }
+                    if self.eat(&Token::Spread) {
+                        props.push(ObjEntry::Spread(self.parse_assign()?));
+                    } else if self.eat(&Token::LBracket) {
+                        let key_expr = self.parse_expr()?;
+                        self.expect(&Token::RBracket)?;
+                        self.expect(&Token::Colon)?;
+                        let val_expr = self.parse_assign()?;
+                        props.push(ObjEntry::Computed(key_expr, val_expr));
                     } else {
-                        Expr::Ident(key.clone())
-                    };
-                    props.push((key, val));
+                        let key = match self.bump() {
+                            Token::Ident(k) | Token::String(k) => k,
+                            Token::Number(n) => n.to_string(),
+                            other => {
+                                return Err(NeroError::JavaScript(format!(
+                                    "invalid object key: {other:?}"
+                                )))
+                            }
+                        };
+                        let val = if self.eat(&Token::Colon) {
+                            self.parse_assign()?
+                        } else if matches!(self.peek(), Token::LParen) {
+                            let params = self.parse_params()?;
+                            let body = self.parse_block()?;
+                            Expr::Function {
+                                name: Some(key.clone()),
+                                params,
+                                body,
+                            }
+                        } else {
+                            Expr::Ident(key.clone())
+                        };
+                        props.push(ObjEntry::Prop(key, val));
+                    }
                     if !self.eat(&Token::Comma) {
                         break;
                     }

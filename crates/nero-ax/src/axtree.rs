@@ -423,6 +423,54 @@ impl<'a> AXBuilder<'a> {
                         value: AXValue::boolean(exp == "true"),
                     });
                 }
+                if self.doc.has_attr(id, sym::READONLY) {
+                    props.push(AXProperty {
+                        name: "readonly".into(),
+                        value: AXValue::boolean(true),
+                    });
+                }
+                if let Some(pressed) = self.doc.get_attr(id, sym::ARIA_PRESSED) {
+                    props.push(AXProperty {
+                        name: "pressed".into(),
+                        value: AXValue::string(pressed),
+                    });
+                }
+                if let Some(sel) = self.doc.get_attr(id, sym::ARIA_SELECTED) {
+                    props.push(AXProperty {
+                        name: "selected".into(),
+                        value: AXValue::boolean(sel == "true"),
+                    });
+                }
+                if self.doc.get_attr(id, sym::ARIA_MODAL) == Some("true") {
+                    props.push(AXProperty {
+                        name: "modal".into(),
+                        value: AXValue::boolean(true),
+                    });
+                }
+                if let Some(cur) = self.doc.get_attr(id, sym::ARIA_CURRENT) {
+                    if cur != "false" {
+                        props.push(AXProperty {
+                            name: "current".into(),
+                            value: AXValue::string(cur),
+                        });
+                    }
+                }
+                if let Some(popup) = self.doc.get_attr(id, sym::ARIA_HASPOPUP) {
+                    if popup != "false" {
+                        props.push(AXProperty {
+                            name: "hasPopup".into(),
+                            value: AXValue::string(popup),
+                        });
+                    }
+                }
+                if let Some(inv) = self.doc.get_attr_str(id, "aria-invalid") {
+                    if inv != "false" {
+                        props.push(AXProperty {
+                            name: "invalid".into(),
+                            value: AXValue::string(inv),
+                        });
+                    }
+                }
                 if let Some(href) = self.doc.get_attr(id, sym::HREF) {
                     props.push(AXProperty {
                         name: "url".into(),
@@ -459,6 +507,8 @@ impl<'a> AXBuilder<'a> {
                     });
                 }
 
+                let description = self.compute_acc_description(id);
+
                 let ax_id = self.alloc_id();
                 let my_idx = self.nodes.len();
                 self.nodes.push(AXNode {
@@ -470,10 +520,7 @@ impl<'a> AXBuilder<'a> {
                     } else {
                         Some(AXValue::computed_string(name))
                     },
-                    description: self
-                        .doc
-                        .get_attr(id, sym::TITLE)
-                        .map(AXValue::computed_string),
+                    description: description.map(AXValue::computed_string),
                     value: value.map(AXValue::string),
                     properties: props,
                     child_ids: Vec::new(),
@@ -501,7 +548,7 @@ impl<'a> AXBuilder<'a> {
 
     fn is_hidden(&self, id: NodeId) -> bool {
         let n = self.doc.node(id);
-        if n.flags.contains(NodeFlags::HIDDEN) {
+        if n.flags.contains(NodeFlags::HIDDEN) || self.doc.is_inert(id) {
             return true;
         }
         if matches!(
@@ -519,6 +566,28 @@ impl<'a> AXBuilder<'a> {
             }
         }
         false
+    }
+
+    /// AccName 1.2 accessible description (`aria-describedby` -> `title`).
+    fn compute_acc_description(&self, id: NodeId) -> Option<String> {
+        if let Some(desc_by) = self.doc.get_attr(id, sym::ARIA_DESCRIBEDBY) {
+            let mut parts = Vec::new();
+            for target in desc_by.split_ascii_whitespace() {
+                if let Some(nid) = self.doc.get_element_by_id(target) {
+                    let t = self.doc.inner_text(nid);
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return Some(parts.join(" "));
+            }
+        }
+        self.doc
+            .get_attr(id, sym::TITLE)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn compute_role(&self, id: NodeId) -> String {

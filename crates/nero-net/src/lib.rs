@@ -1,7 +1,10 @@
+pub mod charset;
 pub mod client;
 pub mod cookies;
 pub mod images;
 pub mod inflate;
+
+pub use charset::decode_response_text;
 
 pub use client::{
     FetchRequest, FetchResponse, HttpClient, NetworkEntry, ResourceRule, SharedResourceCache,

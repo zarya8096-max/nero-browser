@@ -61,6 +61,7 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
     let mut site_name = None;
     let mut lead_image = None;
     let mut meta_desc = None;
+    let mut json_ld_body = None;
 
     let lang = doc
         .document_element()
@@ -111,7 +112,15 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
                 .unwrap_or(false)
         {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(doc.text_content(id).trim()) {
-                harvest_json_ld(&v, &mut title, &mut byline, &mut published_at, &mut lead_image, &base);
+                harvest_json_ld(
+                    &v,
+                    &mut title,
+                    &mut byline,
+                    &mut published_at,
+                    &mut lead_image,
+                    &mut json_ld_body,
+                    &base,
+                );
             }
         } else if n.tag == sym::TIME && published_at.is_none() {
             if let Some(dt) = doc.get_attr_str(id, "datetime") {
@@ -166,8 +175,17 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
 
     flush_section(&mut sections, &mut cur_heading, &mut cur_sec_buf);
 
-    let clean_md = normalize_blank_lines(&md);
-    let clean_plain = normalize_whitespace(&plain);
+    let mut clean_md = normalize_blank_lines(&md);
+    let mut clean_plain = normalize_whitespace(&plain);
+    // Fallback to JSON-LD `articleBody` when SPA shells have sparse DOM text
+    if clean_plain.split_whitespace().count() < 30 {
+        if let Some(ld_body) = json_ld_body {
+            if ld_body.split_whitespace().count() > clean_plain.split_whitespace().count() {
+                clean_plain = normalize_whitespace(&ld_body);
+                clean_md = clean_plain.clone();
+            }
+        }
+    }
     let word_count = clean_plain.split_whitespace().count();
     let reading_time_sec = ((word_count as f64 / 230.0) * 60.0).ceil() as usize;
     // Standard LLM token approximation (~1.33 tokens per English word, or bytes/3.8 for UTF-8)
@@ -212,17 +230,25 @@ fn harvest_json_ld(
     byline: &mut Option<String>,
     published_at: &mut Option<String>,
     lead_image: &mut Option<String>,
+    article_body: &mut Option<String>,
     base: &Option<Url>,
 ) {
     if let Some(arr) = v.as_array() {
         for item in arr {
-            harvest_json_ld(item, title, byline, published_at, lead_image, base);
+            harvest_json_ld(item, title, byline, published_at, lead_image, article_body, base);
         }
         return;
     }
     if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
         for item in graph {
-            harvest_json_ld(item, title, byline, published_at, lead_image, base);
+            harvest_json_ld(item, title, byline, published_at, lead_image, article_body, base);
+        }
+    }
+    if article_body.is_none() {
+        if let Some(body) = v.get("articleBody").and_then(|x| x.as_str()) {
+            if body.len() >= 80 {
+                *article_body = Some(body.to_string());
+            }
         }
     }
     if let Some(hl) = v.get("headline").and_then(|x| x.as_str()) {
@@ -263,8 +289,7 @@ fn harvest_json_ld(
 
 fn pick_main_container(doc: &Document) -> NodeId {
     let body = doc.body().unwrap_or_else(|| doc.root());
-    let mut best_id = body;
-    let mut best_score = 0.0f64;
+    let mut candidates: Vec<(NodeId, f64, usize)> = Vec::new();
 
     for id in doc.descendants(body) {
         let n = doc.node(id);
@@ -277,15 +302,33 @@ fn pick_main_container(doc: &Document) -> NodeId {
         if is_boilerplate_node(doc, id) {
             continue;
         }
-
         let score = score_container(doc, id);
-        if score > best_score {
-            best_score = score;
-            best_id = id;
+        if score > 0.0 {
+            let depth = doc.ancestors(id).count();
+            candidates.push((id, score, depth));
         }
     }
 
-    best_id
+    if candidates.is_empty() {
+        return body;
+    }
+
+    // Prefer the highest-scoring container, breaking near-ties (>=75% of max score)
+    // in favor of the deeper/tighter container so outer wrappers don't pull in sidebars.
+    let max_score = candidates
+        .iter()
+        .map(|(_, s, _)| *s)
+        .fold(0.0f64, f64::max);
+
+    candidates
+        .into_iter()
+        .filter(|(_, s, _)| *s >= max_score * 0.78)
+        .max_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|(id, _, _)| id)
+        .unwrap_or(body)
 }
 
 fn score_container(doc: &Document, id: NodeId) -> f64 {
@@ -478,6 +521,44 @@ fn extract_content_recursive(
                         cur_sec_buf.push('\n');
                     }
                 }
+                sym::OL => {
+                    md.push('\n');
+                    let mut idx = 1usize;
+                    for c in doc.element_children(id) {
+                        if doc.node(c).tag == sym::LI {
+                            md.push_str(&format!("\n{idx}. "));
+                            plain.push('\n');
+                            cur_sec_buf.push('\n');
+                            for gc in doc.children(c) {
+                                extract_content_recursive(
+                                    doc, gc, base, md, plain, sections, cur_heading, cur_sec_buf,
+                                    code_blocks, quotes, images, depth + 1,
+                                );
+                            }
+                            idx += 1;
+                        }
+                    }
+                    md.push('\n');
+                }
+                sym::TABLE => {
+                    render_article_table(doc, id, md, plain, cur_sec_buf);
+                }
+                sym::STRONG | sym::B => {
+                    let t = doc.inner_text(id);
+                    if !t.is_empty() {
+                        push_spaced(md, &format!("**{t}**"));
+                        push_spaced(plain, &t);
+                        push_spaced(cur_sec_buf, &t);
+                    }
+                }
+                sym::EM | sym::I => {
+                    let t = doc.inner_text(id);
+                    if !t.is_empty() {
+                        push_spaced(md, &format!("*{t}*"));
+                        push_spaced(plain, &t);
+                        push_spaced(cur_sec_buf, &t);
+                    }
+                }
                 sym::LI => {
                     md.push_str("\n- ");
                     plain.push('\n');
@@ -581,6 +662,55 @@ fn extract_content_recursive(
         }
         _ => {}
     }
+}
+
+fn render_article_table(
+    doc: &Document,
+    table_id: NodeId,
+    md: &mut String,
+    plain: &mut String,
+    cur_sec_buf: &mut String,
+) {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for tr in doc.descendants(table_id) {
+        if doc.node(tr).tag != sym::TR {
+            continue;
+        }
+        let mut cells = Vec::new();
+        for c in doc.element_children(tr) {
+            let t = doc.node(c).tag;
+            if t == sym::TH || t == sym::TD {
+                cells.push(doc.inner_text(c).replace('|', "\\|"));
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+    md.push_str("\n\n");
+    for (r_idx, row) in rows.iter().enumerate() {
+        md.push('|');
+        for ci in 0..cols {
+            let cell = row.get(ci).map(String::as_str).unwrap_or("");
+            md.push_str(&format!(" {cell} |"));
+        }
+        md.push('\n');
+        if r_idx == 0 {
+            md.push('|');
+            for _ in 0..cols {
+                md.push_str(" --- |");
+            }
+            md.push('\n');
+        }
+        let line = row.join(" | ");
+        plain.push_str(&format!("\n{line}"));
+        cur_sec_buf.push_str(&format!("\n{line}"));
+    }
+    md.push('\n');
 }
 
 fn flush_section(

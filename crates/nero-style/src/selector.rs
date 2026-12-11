@@ -75,8 +75,11 @@ pub enum PseudoClass {
     OnlyChild,
     FirstOfType,
     LastOfType,
+    OnlyOfType,
     NthChild(i32, i32),     // An + B
     NthLastChild(i32, i32), // An + B
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
     Empty,
     Root,
     Checked,
@@ -86,6 +89,8 @@ pub enum PseudoClass {
     Required,
     Optional,
     ReadOnly,
+    ReadWrite,
+    PlaceholderShown,
     Link,
     Visited,
     Hover,
@@ -212,26 +217,21 @@ fn parse_compound(input: &str, start: usize) -> Result<(CompoundSelector, usize)
         match bytes[i] {
             b'#' => {
                 i += 1;
-                let s = i;
-                while i < len && is_ident_char(bytes[i]) {
-                    i += 1;
-                }
-                if i == s {
+                let (ident, next_i) = parse_css_ident(input, i);
+                if ident.is_empty() {
                     return Err(NeroError::InvalidSelector(input.into()));
                 }
-                comp.simple.push(SimpleSelector::Id(input[s..i].to_string()));
+                i = next_i;
+                comp.simple.push(SimpleSelector::Id(ident));
             }
             b'.' => {
                 i += 1;
-                let s = i;
-                while i < len && is_ident_char(bytes[i]) {
-                    i += 1;
-                }
-                if i == s {
+                let (ident, next_i) = parse_css_ident(input, i);
+                if ident.is_empty() {
                     return Err(NeroError::InvalidSelector(input.into()));
                 }
-                comp.simple
-                    .push(SimpleSelector::Class(input[s..i].to_string()));
+                i = next_i;
+                comp.simple.push(SimpleSelector::Class(ident));
             }
             b'[' => {
                 let (attr_sel, next_i) = parse_attr_selector(input, i)?;
@@ -381,6 +381,7 @@ fn parse_pseudo_class(name: &str, arg: Option<&str>) -> Result<Option<PseudoClas
         "only-child" => Some(PseudoClass::OnlyChild),
         "first-of-type" => Some(PseudoClass::FirstOfType),
         "last-of-type" => Some(PseudoClass::LastOfType),
+        "only-of-type" => Some(PseudoClass::OnlyOfType),
         "nth-child" => {
             let (a, b) = parse_an_plus_b(arg.unwrap_or("1"));
             Some(PseudoClass::NthChild(a, b))
@@ -388,6 +389,14 @@ fn parse_pseudo_class(name: &str, arg: Option<&str>) -> Result<Option<PseudoClas
         "nth-last-child" => {
             let (a, b) = parse_an_plus_b(arg.unwrap_or("1"));
             Some(PseudoClass::NthLastChild(a, b))
+        }
+        "nth-of-type" => {
+            let (a, b) = parse_an_plus_b(arg.unwrap_or("1"));
+            Some(PseudoClass::NthOfType(a, b))
+        }
+        "nth-last-of-type" => {
+            let (a, b) = parse_an_plus_b(arg.unwrap_or("1"));
+            Some(PseudoClass::NthLastOfType(a, b))
         }
         "empty" => Some(PseudoClass::Empty),
         "root" => Some(PseudoClass::Root),
@@ -398,6 +407,8 @@ fn parse_pseudo_class(name: &str, arg: Option<&str>) -> Result<Option<PseudoClas
         "required" => Some(PseudoClass::Required),
         "optional" => Some(PseudoClass::Optional),
         "read-only" => Some(PseudoClass::ReadOnly),
+        "read-write" => Some(PseudoClass::ReadWrite),
+        "placeholder-shown" => Some(PseudoClass::PlaceholderShown),
         "link" | "any-link" => Some(PseudoClass::Link),
         "visited" => Some(PseudoClass::Visited),
         "hover" => Some(PseudoClass::Hover),
@@ -624,6 +635,16 @@ fn matches_pseudo(doc: &Document, node: NodeId, pc: &PseudoClass) -> bool {
         PseudoClass::Required => doc.has_attr(node, sym::REQUIRED),
         PseudoClass::Optional => !doc.has_attr(node, sym::REQUIRED),
         PseudoClass::ReadOnly => doc.has_attr(node, sym::READONLY),
+        PseudoClass::ReadWrite => {
+            matches!(n.tag, sym::INPUT | sym::TEXTAREA)
+                && !doc.has_attr(node, sym::READONLY)
+                && !doc.is_disabled(node)
+        }
+        PseudoClass::PlaceholderShown => {
+            matches!(n.tag, sym::INPUT | sym::TEXTAREA)
+                && doc.has_attr(node, sym::PLACEHOLDER)
+                && doc.form_value(node).is_empty()
+        }
         PseudoClass::Link => matches!(n.tag, sym::A | sym::AREA) && doc.has_attr(node, sym::HREF),
         PseudoClass::Visited | PseudoClass::Hover | PseudoClass::Active => false,
         PseudoClass::FirstChild => elem_sibling_index(doc, node).0 == 1,
@@ -637,12 +658,22 @@ fn matches_pseudo(doc: &Document, node: NodeId, pc: &PseudoClass) -> bool {
             let (idx, total) = elem_type_index(doc, node);
             idx == total && total > 0
         }
+        PseudoClass::OnlyOfType => elem_type_index(doc, node).1 == 1,
         PseudoClass::NthChild(a, b) => {
             let (idx, _) = elem_sibling_index(doc, node);
             matches_an_plus_b(idx as i32, *a, *b)
         }
         PseudoClass::NthLastChild(a, b) => {
             let (idx, total) = elem_sibling_index(doc, node);
+            let from_end = (total - idx + 1) as i32;
+            matches_an_plus_b(from_end, *a, *b)
+        }
+        PseudoClass::NthOfType(a, b) => {
+            let (idx, _) = elem_type_index(doc, node);
+            matches_an_plus_b(idx as i32, *a, *b)
+        }
+        PseudoClass::NthLastOfType(a, b) => {
+            let (idx, total) = elem_type_index(doc, node);
             let from_end = (total - idx + 1) as i32;
             matches_an_plus_b(from_end, *a, *b)
         }
@@ -756,6 +787,29 @@ fn skip_ws(bytes: &[u8], i: &mut usize) {
 #[inline]
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'-' || b >= 128
+}
+
+/// Parses a CSS identifier supporting backslash escapes (e.g., Tailwind `.w-1\/2`, `.md\:flex`).
+fn parse_css_ident(input: &str, start: usize) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut out = String::new();
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 1;
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else if is_ident_char(bytes[i]) {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, i)
 }
 
 #[inline]

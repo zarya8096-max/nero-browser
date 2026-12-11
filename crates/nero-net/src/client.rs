@@ -81,7 +81,7 @@ pub struct FetchResponse {
 
 impl FetchResponse {
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        crate::charset::decode_response_text(&self.body, &self.content_type)
     }
 }
 

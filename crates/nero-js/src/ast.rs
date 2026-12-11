@@ -7,15 +7,31 @@ pub enum Stmt {
         name: String,
         init: Option<Expr>,
     },
+    DestructureObj {
+        fields: Vec<(String, String)>, // (prop_key, local_binding)
+        init: Expr,
+    },
+    DestructureArr {
+        names: Vec<String>,
+        init: Expr,
+    },
     Block(Vec<Stmt>),
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
         else_branch: Option<Box<Stmt>>,
     },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
     While {
         cond: Expr,
         body: Box<Stmt>,
+    },
+    Switch {
+        disc: Expr,
+        cases: Vec<(Option<Expr>, Vec<Stmt>)>,
     },
     For {
         init: Option<Box<Stmt>>,
@@ -48,6 +64,13 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone)]
+pub enum ObjEntry {
+    Prop(String, Expr),
+    Computed(Expr, Expr),
+    Spread(Expr),
+}
+
+#[derive(Debug, Clone)]
 pub enum Expr {
     Undefined,
     Null,
@@ -56,8 +79,9 @@ pub enum Expr {
     String(String),
     Template(Vec<TemplatePart>),
     Ident(String),
+    Spread(Box<Expr>),
     Array(Vec<Expr>),
-    Object(Vec<(String, Expr)>),
+    Object(Vec<ObjEntry>),
     Function {
         name: Option<String>,
         params: Vec<String>,
@@ -115,6 +139,7 @@ pub enum UnaryOp {
     Not,
     Typeof,
     Void,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +164,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
     Eq,
     Ne,
     StrictEq,

@@ -544,14 +544,24 @@ impl Document {
             return self.text_content(id);
         }
         if n.tag == sym::SELECT {
+            let mut first_enabled: Option<String> = None;
             for child in self.descendants(id) {
                 let cn = &self.nodes[child.index()];
-                if cn.tag == sym::OPTION && cn.flags.contains(NodeFlags::SELECTED) {
-                    return self
+                if cn.tag == sym::OPTION {
+                    let val = self
                         .get_attr(child, sym::VALUE)
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| self.text_content(child).trim().to_string());
+                    if cn.flags.contains(NodeFlags::SELECTED) {
+                        return val;
+                    }
+                    if first_enabled.is_none() && !cn.flags.contains(NodeFlags::DISABLED) {
+                        first_enabled = Some(val);
+                    }
                 }
+            }
+            if let Some(first) = first_enabled {
+                return first;
             }
         }
         self.get_attr(id, sym::VALUE).unwrap_or("").to_string()
@@ -586,13 +596,73 @@ impl Document {
         }
     }
 
+    /// Selects a radio input, unchecking all other radio inputs with the same `name` in the same form/document.
+    pub fn select_radio(&mut self, id: NodeId) {
+        let name = self.get_attr(id, sym::NAME).map(|s| s.to_string());
+        if let Some(group) = name {
+            if !group.is_empty() {
+                let scope = self
+                    .ancestors(id)
+                    .find(|&a| self.nodes[a.index()].tag == sym::FORM)
+                    .unwrap_or(NodeId::DOCUMENT);
+                let peers: Vec<NodeId> = self
+                    .descendants(scope)
+                    .filter(|&d| {
+                        let dn = &self.nodes[d.index()];
+                        dn.kind == NodeKind::Element
+                            && dn.tag == sym::INPUT
+                            && self
+                                .get_attr(d, sym::TYPE)
+                                .map(|t| t.eq_ignore_ascii_case("radio"))
+                                .unwrap_or(false)
+                            && self.get_attr(d, sym::NAME) == Some(group.as_str())
+                    })
+                    .collect();
+                for peer in peers {
+                    self.nodes[peer.index()].flags.remove(NodeFlags::CHECKED);
+                }
+            }
+        }
+        self.nodes[id.index()].flags.insert(NodeFlags::CHECKED);
+    }
+
     pub fn is_checked(&self, id: NodeId) -> bool {
         self.nodes[id.index()].flags.contains(NodeFlags::CHECKED)
     }
 
+    /// HTML5-compliant disabled check including ancestor `<fieldset disabled>` (excluding its first `<legend>`).
     pub fn is_disabled(&self, id: NodeId) -> bool {
-        self.nodes[id.index()].flags.contains(NodeFlags::DISABLED)
+        if self.nodes[id.index()].flags.contains(NodeFlags::DISABLED)
             || self.get_attr(id, sym::ARIA_DISABLED) == Some("true")
+        {
+            return true;
+        }
+        let mut prev_anc = id;
+        for anc in self.ancestors(id) {
+            let an = &self.nodes[anc.index()];
+            if an.kind == NodeKind::Element
+                && an.tag == sym::FIELDSET
+                && an.flags.contains(NodeFlags::DISABLED)
+            {
+                let first_legend = self
+                    .element_children(anc)
+                    .find(|&c| self.nodes[c.index()].tag == sym::LEGEND);
+                if first_legend != Some(prev_anc) {
+                    return true;
+                }
+            }
+            prev_anc = anc;
+        }
+        false
+    }
+
+    /// HTML `[inert]` check (element or any ancestor carries `inert`).
+    pub fn is_inert(&self, id: NodeId) -> bool {
+        if self.get_attr_str(id, "inert").is_some() {
+            return true;
+        }
+        self.ancestors(id)
+            .any(|a| self.nodes[a.index()].kind == NodeKind::Element && self.get_attr_str(a, "inert").is_some())
     }
 
     pub fn focus(&mut self, id: NodeId) {

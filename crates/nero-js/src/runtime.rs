@@ -1,4 +1,4 @@
-use crate::ast::{AssignOp, BinOp, Expr, Stmt, UnaryOp, UpdateOp};
+use crate::ast::{AssignOp, BinOp, Expr, ObjEntry, Stmt, UnaryOp, UpdateOp};
 use crate::lexer::TemplatePart;
 use crate::parser::parse_program;
 use crate::value::{CdpRemoteObject, HostKind, JsFunction, JsValue, Scope};
@@ -55,6 +55,7 @@ enum Flow {
 pub struct JsRuntime<'a, 'b> {
     host: &'b mut JsHostState<'a>,
     global: Rc<RefCell<Scope>>,
+    listeners: HashMap<(u32, String), Vec<JsValue>>,
     steps: usize,
     max_steps: usize,
     call_depth: usize,
@@ -66,6 +67,7 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
         let mut rt = Self {
             host,
             global: Self::build_global_scope(),
+            listeners: HashMap::new(),
             steps: 0,
             max_steps: 250_000,
             call_depth: 0,
@@ -84,8 +86,11 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             }
         };
 
-        let mut last = JsValue::Undefined;
         let scope = Rc::clone(&rt.global);
+        // ECMAScript function declaration hoisting before executing program statements
+        hoist_functions(&stmts, &scope);
+
+        let mut last = JsValue::Undefined;
         for stmt in &stmts {
             match rt.exec_stmt(stmt, &scope) {
                 Ok((val, Flow::None)) => last = val,
@@ -140,6 +145,7 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
         Scope::define(&g, "Object", JsValue::HostObject(HostKind::ObjectCtor));
         Scope::define(&g, "Array", JsValue::HostObject(HostKind::ArrayCtor));
         Scope::define(&g, "Date", JsValue::HostObject(HostKind::DateCtor));
+        Scope::define(&g, "Promise", JsValue::HostObject(HostKind::PromiseCtor));
         Scope::define(&g, "NaN", JsValue::Number(f64::NAN));
         Scope::define(&g, "Infinity", JsValue::Number(f64::INFINITY));
         for name in [
@@ -186,8 +192,25 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 Scope::define(scope, name, v);
                 Ok((JsValue::Undefined, Flow::None))
             }
+            Stmt::DestructureObj { fields, init } => {
+                let obj = self.eval_expr(init, scope)?;
+                for (prop, local) in fields {
+                    let val = self.get_member(&obj, prop)?;
+                    Scope::define(scope, local, val);
+                }
+                Ok((JsValue::Undefined, Flow::None))
+            }
+            Stmt::DestructureArr { names, init } => {
+                let arr = self.eval_expr(init, scope)?;
+                for (i, name) in names.iter().enumerate() {
+                    let val = self.get_index(&arr, &JsValue::Number(i as f64))?;
+                    Scope::define(scope, name, val);
+                }
+                Ok((JsValue::Undefined, Flow::None))
+            }
             Stmt::Block(stmts) => {
                 let inner = Scope::new(Some(Rc::clone(scope)));
+                hoist_functions(stmts, &inner);
                 let mut last = JsValue::Undefined;
                 for s in stmts {
                     let (v, f) = self.exec_stmt(s, &inner)?;
@@ -197,6 +220,60 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                     last = v;
                 }
                 Ok((last, Flow::None))
+            }
+            Stmt::DoWhile { body, cond } => {
+                loop {
+                    let (_, f) = self.exec_stmt(body, scope)?;
+                    match f {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        other => return Ok((JsValue::Undefined, other)),
+                    }
+                    if !self.eval_expr(cond, scope)?.is_truthy() {
+                        break;
+                    }
+                }
+                Ok((JsValue::Undefined, Flow::None))
+            }
+            Stmt::Switch { disc, cases } => {
+                let target = self.eval_expr(disc, scope)?;
+                let mut matched = false;
+                let mut default_idx = None;
+                for (i, (test, _)) in cases.iter().enumerate() {
+                    if let Some(expr) = test {
+                        if self.eval_expr(expr, scope)?.strict_eq(&target) {
+                            matched = true;
+                            for (_, stmts) in &cases[i..] {
+                                for s in stmts {
+                                    let (_, f) = self.exec_stmt(s, scope)?;
+                                    match f {
+                                        Flow::None => {}
+                                        Flow::Break => return Ok((JsValue::Undefined, Flow::None)),
+                                        other => return Ok((JsValue::Undefined, other)),
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    } else {
+                        default_idx = Some(i);
+                    }
+                }
+                if !matched {
+                    if let Some(di) = default_idx {
+                        for (_, stmts) in &cases[di..] {
+                            for s in stmts {
+                                let (_, f) = self.exec_stmt(s, scope)?;
+                                match f {
+                                    Flow::None => {}
+                                    Flow::Break => return Ok((JsValue::Undefined, Flow::None)),
+                                    other => return Ok((JsValue::Undefined, other)),
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((JsValue::Undefined, Flow::None))
             }
             Stmt::If {
                 cond,
@@ -399,17 +476,42 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 // Check window properties
                 self.get_host_prop(&HostKind::Window, name)
             }
+            Expr::Spread(inner) => self.eval_expr(inner, scope),
             Expr::Array(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
-                    vals.push(self.eval_expr(item, scope)?);
+                    if let Expr::Spread(inner) = item {
+                        match self.eval_expr(inner, scope)? {
+                            JsValue::Array(a) => vals.extend(a.borrow().iter().cloned()),
+                            JsValue::Set(s) => vals.extend(s.borrow().iter().cloned()),
+                            other => vals.push(other),
+                        }
+                    } else {
+                        vals.push(self.eval_expr(item, scope)?);
+                    }
                 }
                 Ok(JsValue::Array(Rc::new(RefCell::new(vals))))
             }
             Expr::Object(entries) => {
                 let mut map = HashMap::with_capacity(entries.len());
-                for (k, v) in entries {
-                    map.insert(k.clone(), self.eval_expr(v, scope)?);
+                for entry in entries {
+                    match entry {
+                        ObjEntry::Prop(k, v) => {
+                            map.insert(k.clone(), self.eval_expr(v, scope)?);
+                        }
+                        ObjEntry::Computed(ke, ve) => {
+                            let k = self.eval_expr(ke, scope)?.to_js_string();
+                            let v = self.eval_expr(ve, scope)?;
+                            map.insert(k, v);
+                        }
+                        ObjEntry::Spread(se) => {
+                            if let JsValue::Object(src) = self.eval_expr(se, scope)? {
+                                for (k, v) in src.borrow().iter() {
+                                    map.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(JsValue::Object(Rc::new(RefCell::new(map))))
             }
@@ -433,6 +535,17 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 UnaryOp::Void => {
                     self.eval_expr(expr, scope)?;
                     Ok(JsValue::Undefined)
+                }
+                UnaryOp::Delete => {
+                    if let Expr::Member {
+                        object, property, ..
+                    } = expr.as_ref()
+                    {
+                        if let JsValue::Object(map) = self.eval_expr(object, scope)? {
+                            map.borrow_mut().remove(property);
+                        }
+                    }
+                    Ok(JsValue::Bool(true))
                 }
             },
             Expr::Binary { op, left, right } => self.eval_binary(*op, left, right, scope),
@@ -503,7 +616,15 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             } => {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a, scope)?);
+                    if let Expr::Spread(inner) = a {
+                        match self.eval_expr(inner, scope)? {
+                            JsValue::Array(arr) => eval_args.extend(arr.borrow().iter().cloned()),
+                            JsValue::Set(set) => eval_args.extend(set.borrow().iter().cloned()),
+                            other => eval_args.push(other),
+                        }
+                    } else {
+                        eval_args.push(self.eval_expr(a, scope)?);
+                    }
                 }
                 match callee.as_ref() {
                     Expr::Member {
@@ -555,6 +676,31 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                     if name == "Date" {
                         return Ok(JsValue::Number(now_ms() as f64));
                     }
+                    if name == "Map" {
+                        let mut m = HashMap::new();
+                        if let Some(JsValue::Array(entries)) = eval_args.first() {
+                            for pair in entries.borrow().iter() {
+                                if let JsValue::Array(p) = pair {
+                                    let pb = p.borrow();
+                                    if pb.len() >= 2 {
+                                        m.insert(pb[0].to_js_string(), pb[1].clone());
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(JsValue::Map(Rc::new(RefCell::new(m))));
+                    }
+                    if name == "Set" {
+                        let mut items = Vec::new();
+                        if let Some(JsValue::Array(init)) = eval_args.first() {
+                            for v in init.borrow().iter() {
+                                if !items.iter().any(|x: &JsValue| x.strict_eq(v)) {
+                                    items.push(v.clone());
+                                }
+                            }
+                        }
+                        return Ok(JsValue::Set(Rc::new(RefCell::new(items))));
+                    }
                 }
                 Ok(JsValue::Object(Rc::new(RefCell::new(HashMap::new()))))
             }
@@ -605,6 +751,7 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             BinOp::Mul => JsValue::Number(l.to_number() * r.to_number()),
             BinOp::Div => JsValue::Number(l.to_number() / r.to_number()),
             BinOp::Mod => JsValue::Number(l.to_number() % r.to_number()),
+            BinOp::Pow => JsValue::Number(l.to_number().powf(r.to_number())),
             BinOp::StrictEq => JsValue::Bool(l.strict_eq(&r)),
             BinOp::StrictNe => JsValue::Bool(!l.strict_eq(&r)),
             BinOp::Eq => JsValue::Bool(l.loose_eq(&r)),
@@ -683,6 +830,20 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             JsValue::Array(arr) => {
                 if prop == "length" {
                     Ok(JsValue::Number(arr.borrow().len() as f64))
+                } else {
+                    Ok(JsValue::Undefined)
+                }
+            }
+            JsValue::Map(m) => {
+                if prop == "size" {
+                    Ok(JsValue::Number(m.borrow().len() as f64))
+                } else {
+                    Ok(JsValue::Undefined)
+                }
+            }
+            JsValue::Set(s) => {
+                if prop == "size" {
+                    Ok(JsValue::Number(s.borrow().len() as f64))
                 } else {
                     Ok(JsValue::Undefined)
                 }
@@ -1009,6 +1170,15 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
     }
 
     fn call_value(&mut self, func: &JsValue, args: Vec<JsValue>) -> Result<JsValue> {
+        self.call_value_with_this(func, None, args)
+    }
+
+    fn call_value_with_this(
+        &mut self,
+        func: &JsValue,
+        this_val: Option<JsValue>,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue> {
         match func {
             JsValue::Function(f) => {
                 // Keep recursion safely bounded even on small 2 MB worker stacks in debug builds
@@ -1019,10 +1189,14 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 }
                 self.call_depth += 1;
                 let fn_scope = Scope::new(Some(Rc::clone(&f.env)));
+                if let Some(tv) = this_val {
+                    Scope::define(&fn_scope, "this", tv);
+                }
                 for (i, p) in f.params.iter().enumerate() {
                     let v = args.get(i).cloned().unwrap_or(JsValue::Undefined);
                     Scope::define(&fn_scope, p, v);
                 }
+                hoist_functions(&f.body, &fn_scope);
                 let mut ret = Ok(JsValue::Undefined);
                 for stmt in &f.body {
                     match self.exec_stmt(stmt, &fn_scope) {
@@ -1127,20 +1301,85 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
     }
 
     fn call_method(&mut self, recv: &JsValue, method: &str, args: Vec<JsValue>) -> Result<JsValue> {
-        // User-defined method stored on an Object
+        // User-defined method stored on an Object (with proper `this` binding!)
         if let JsValue::Object(map) = recv {
             if let Some(f) = map.borrow().get(method).cloned() {
-                return self.call_value(&f, args);
+                return self.call_value_with_this(&f, Some(recv.clone()), args);
             }
         }
 
         match recv {
             JsValue::String(s) => self.call_string_method(s, method, args),
             JsValue::Array(arr) => self.call_array_method(arr, method, args),
+            JsValue::Map(m) => self.call_map_method(m, method, args),
+            JsValue::Set(s) => self.call_set_method(s, method, args),
+            JsValue::Promise(inner) => {
+                if method == "then" {
+                    if let Some(cb) = args.first() {
+                        let next = self.call_value(cb, vec![(**inner).clone()])?;
+                        return Ok(JsValue::Promise(Box::new(next)));
+                    }
+                }
+                Ok(recv.clone())
+            }
             JsValue::DomNode(id) => self.call_dom_method(*id, method, args),
             JsValue::HostObject(kind) => self.call_host_method(kind, method, args),
             _ => Ok(JsValue::Undefined),
         }
+    }
+
+    fn call_map_method(
+        &self,
+        m: &Rc<RefCell<HashMap<String, JsValue>>>,
+        method: &str,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue> {
+        let k = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+        Ok(match method {
+            "get" => m.borrow().get(&k).cloned().unwrap_or(JsValue::Undefined),
+            "has" => JsValue::Bool(m.borrow().contains_key(&k)),
+            "set" => {
+                let v = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                m.borrow_mut().insert(k, v);
+                JsValue::Map(Rc::clone(m))
+            }
+            "delete" => JsValue::Bool(m.borrow_mut().remove(&k).is_some()),
+            "clear" => {
+                m.borrow_mut().clear();
+                JsValue::Undefined
+            }
+            _ => JsValue::Undefined,
+        })
+    }
+
+    fn call_set_method(
+        &self,
+        s: &Rc<RefCell<Vec<JsValue>>>,
+        method: &str,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue> {
+        let val = args.first().cloned().unwrap_or(JsValue::Undefined);
+        Ok(match method {
+            "has" => JsValue::Bool(s.borrow().iter().any(|x| x.strict_eq(&val))),
+            "add" => {
+                let mut g = s.borrow_mut();
+                if !g.iter().any(|x| x.strict_eq(&val)) {
+                    g.push(val);
+                }
+                JsValue::Set(Rc::clone(s))
+            }
+            "delete" => {
+                let mut g = s.borrow_mut();
+                let before = g.len();
+                g.retain(|x| !x.strict_eq(&val));
+                JsValue::Bool(g.len() < before)
+            }
+            "clear" => {
+                s.borrow_mut().clear();
+                JsValue::Undefined
+            }
+            _ => JsValue::Undefined,
+        })
     }
 
     fn call_string_method(&self, s: &str, method: &str, args: Vec<JsValue>) -> Result<JsValue> {
@@ -1395,17 +1634,36 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 self.host.doc.focus(id);
                 JsValue::Undefined
             }
+            "addEventListener" => {
+                if let Some(cb) = args.get(1) {
+                    self.listeners
+                        .entry((id.0, a0))
+                        .or_default()
+                        .push(cb.clone());
+                }
+                JsValue::Undefined
+            }
+            "dispatchEvent" => {
+                let ev_type = if let Some(JsValue::Object(o)) = args.first() {
+                    o.borrow()
+                        .get("type")
+                        .map(|v| v.to_js_string())
+                        .unwrap_or(a0)
+                } else {
+                    a0
+                };
+                self.fire_listeners(id.0, &ev_type)?;
+                JsValue::Bool(true)
+            }
             "click" => {
-                if self.host.doc.node(id).tag == sym::INPUT
-                    && self
-                        .host
-                        .doc
-                        .get_attr(id, sym::TYPE)
-                        .map(|t| t.eq_ignore_ascii_case("checkbox"))
-                        .unwrap_or(false)
-                {
-                    let cur = self.host.doc.is_checked(id);
-                    self.host.doc.set_checked(id, !cur);
+                if self.host.doc.node(id).tag == sym::INPUT {
+                    let ty = self.host.doc.get_attr(id, sym::TYPE).unwrap_or("");
+                    if ty.eq_ignore_ascii_case("checkbox") {
+                        let cur = self.host.doc.is_checked(id);
+                        self.host.doc.set_checked(id, !cur);
+                    } else if ty.eq_ignore_ascii_case("radio") {
+                        self.host.doc.select_radio(id);
+                    }
                 }
                 if let Some(onclick) = self.host.doc.get_attr_str(id, "onclick").map(|s| s.to_string()) {
                     if let Ok(stmts) = parse_program(&onclick) {
@@ -1415,6 +1673,7 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                         }
                     }
                 }
+                self.fire_listeners(id.0, "click")?;
                 JsValue::Undefined
             }
             "getBoundingClientRect" => {
@@ -1605,6 +1864,21 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
                 }
             }
             HostKind::ObjectCtor => match method {
+                "assign" => {
+                    if let Some(JsValue::Object(target)) = args.first() {
+                        for src in args.iter().skip(1) {
+                            if let JsValue::Object(sm) = src {
+                                let mut tm = target.borrow_mut();
+                                for (k, v) in sm.borrow().iter() {
+                                    tm.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        JsValue::Object(Rc::clone(target))
+                    } else {
+                        JsValue::Undefined
+                    }
+                }
                 "keys" => {
                     if let Some(JsValue::Object(o)) = args.first() {
                         let keys: Vec<JsValue> = o
@@ -1654,6 +1928,12 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             },
             HostKind::DateCtor => match method {
                 "now" => JsValue::Number(now_ms() as f64),
+                _ => JsValue::Undefined,
+            },
+            HostKind::PromiseCtor => match method {
+                "resolve" => JsValue::Promise(Box::new(
+                    args.first().cloned().unwrap_or(JsValue::Undefined),
+                )),
                 _ => JsValue::Undefined,
             },
             HostKind::ClassList(nid) => {
@@ -1709,6 +1989,39 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             }
             _ => JsValue::Undefined,
         })
+    }
+
+    fn fire_listeners(&mut self, node_id: u32, event_type: &str) -> Result<()> {
+        let cbs = self
+            .listeners
+            .get(&(node_id, event_type.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        for cb in cbs {
+            let mut ev = HashMap::new();
+            ev.insert("type".into(), JsValue::String(event_type.into()));
+            ev.insert("target".into(), JsValue::DomNode(NodeId(node_id)));
+            self.call_value_with_this(
+                &cb,
+                Some(JsValue::DomNode(NodeId(node_id))),
+                vec![JsValue::Object(Rc::new(RefCell::new(ev)))],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn hoist_functions(stmts: &[Stmt], scope: &Rc<RefCell<Scope>>) {
+    for s in stmts {
+        if let Stmt::FnDecl { name, params, body } = s {
+            let func = JsValue::Function(Rc::new(JsFunction {
+                name: Some(name.clone()),
+                params: params.clone(),
+                body: body.clone(),
+                env: Rc::clone(scope),
+            }));
+            Scope::define(scope, name, func);
+        }
     }
 }
 

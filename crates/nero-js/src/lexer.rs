@@ -12,6 +12,7 @@ pub enum Token {
     Return,
     If,
     Else,
+    Do,
     While,
     For,
     Of,
@@ -51,6 +52,7 @@ pub enum Token {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     PlusPlus,
@@ -235,6 +237,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                 "return" => Token::Return,
                 "if" => Token::If,
                 "else" => Token::Else,
+                "do" => Token::Do,
                 "while" => Token::While,
                 "for" => Token::For,
                 "of" => Token::Of,
@@ -305,6 +308,9 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             i += 2;
         } else if rem.starts_with("--") {
             tokens.push(Token::MinusMinus);
+            i += 2;
+        } else if rem.starts_with("**") {
+            tokens.push(Token::StarStar);
             i += 2;
         } else if rem.starts_with("+=") {
             tokens.push(Token::PlusEq);
