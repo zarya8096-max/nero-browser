@@ -79,7 +79,7 @@ enum Commands {
         #[arg(long)]
         query: Option<String>,
     },
-    /// Fast public image search (Wikimedia Commons or Openverse)
+    /// Fast public image search (Wikimedia Commons, NASA, or Openverse)
     ImgSearch {
         query: String,
         #[arg(long, default_value_t = 10)]

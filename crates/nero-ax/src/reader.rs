@@ -62,6 +62,7 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
     let mut lead_image = None;
     let mut meta_desc = None;
     let mut json_ld_body = None;
+    let mut json_ld_headline = None;
 
     let lang = doc
         .document_element()
@@ -114,7 +115,7 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(doc.text_content(id).trim()) {
                 harvest_json_ld(
                     &v,
-                    &mut title,
+                    &mut json_ld_headline,
                     &mut byline,
                     &mut published_at,
                     &mut lead_image,
@@ -134,18 +135,28 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
     // 2. Pick the highest-scoring article container node
     let root_candidate = pick_main_container(doc);
 
-    // Prefer <h1> inside main container if cleaner than <title> (handles ASCII -, em-dash —, en-dash –, |)
-    if let Some(h1) = find_first_h1(doc, root_candidate) {
-        let h1_text = doc.inner_text(h1);
-        if h1_text.len() >= 8
-            && (title.is_empty()
-                || title.contains(" | ")
-                || title.contains(" - ")
-                || title.contains(" \u{2014} ")
-                || title.contains(" \u{2013} "))
+    // Prefer primary document <h1> (e.g. `#firstHeading` on Wikipedia or <h1> inside main container)
+    // over noisy `<title>` with site suffixes (` - Wikipedia`, ` — Site`, ` | Site`).
+    let first_heading = doc.get_element_by_id("firstHeading");
+    let doc_h1 = first_heading
+        .or_else(|| find_first_h1(doc, root_candidate))
+        .or_else(|| find_first_h1(doc, doc.root()));
+    if let Some(h1) = doc_h1 {
+        let h1_text = clean_inline_text(doc, h1);
+        let is_authoritative_heading = first_heading.is_some();
+        if (is_authoritative_heading && !h1_text.is_empty())
+            || (h1_text.len() >= 3
+                && (title.is_empty()
+                    || title.contains(" | ")
+                    || title.contains(" - ")
+                    || title.contains(" \u{2014} ")
+                    || title.contains(" \u{2013} ")))
         {
             title = h1_text;
         }
+    } else if let Some(hl) = json_ld_headline.as_ref() {
+        // When no DOM <h1> exists (e.g. JS SPA shells), adopt JSON-LD headline
+        title = hl.clone();
     }
 
     // 3. Walk the winning subtree and extract clean Markdown, sections, quotes, code, and images
@@ -183,6 +194,9 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
             if ld_body.split_whitespace().count() > clean_plain.split_whitespace().count() {
                 clean_plain = normalize_whitespace(&ld_body);
                 clean_md = clean_plain.clone();
+                if let Some(hl) = json_ld_headline {
+                    title = hl;
+                }
             }
         }
     }
@@ -226,7 +240,7 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
 
 fn harvest_json_ld(
     v: &serde_json::Value,
-    title: &mut String,
+    headline: &mut Option<String>,
     byline: &mut Option<String>,
     published_at: &mut Option<String>,
     lead_image: &mut Option<String>,
@@ -235,13 +249,13 @@ fn harvest_json_ld(
 ) {
     if let Some(arr) = v.as_array() {
         for item in arr {
-            harvest_json_ld(item, title, byline, published_at, lead_image, article_body, base);
+            harvest_json_ld(item, headline, byline, published_at, lead_image, article_body, base);
         }
         return;
     }
     if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
         for item in graph {
-            harvest_json_ld(item, title, byline, published_at, lead_image, article_body, base);
+            harvest_json_ld(item, headline, byline, published_at, lead_image, article_body, base);
         }
     }
     if article_body.is_none() {
@@ -251,9 +265,11 @@ fn harvest_json_ld(
             }
         }
     }
-    if let Some(hl) = v.get("headline").and_then(|x| x.as_str()) {
-        if title.is_empty() || hl.len() >= 10 {
-            *title = hl.to_string();
+    if headline.is_none() {
+        if let Some(hl) = v.get("headline").and_then(|x| x.as_str()) {
+            if !hl.trim().is_empty() {
+                *headline = Some(hl.trim().to_string());
+            }
         }
     }
     if published_at.is_none() {
@@ -288,6 +304,17 @@ fn harvest_json_ld(
 }
 
 fn pick_main_container(doc: &Document) -> NodeId {
+    // Explicit high-confidence CMS/Wikipedia main article containers
+    if let Some(mw) = doc.get_element_by_id("mw-content-text") {
+        // Prefer inner `.mw-parser-output` inside `#mw-content-text` when present
+        for d in doc.descendants(mw) {
+            if doc.node(d).kind == NodeKind::Element && doc.has_class(d, "mw-parser-output") {
+                return d;
+            }
+        }
+        return mw;
+    }
+
     let body = doc.body().unwrap_or_else(|| doc.root());
     let mut candidates: Vec<(NodeId, f64, usize)> = Vec::new();
 
@@ -313,8 +340,8 @@ fn pick_main_container(doc: &Document) -> NodeId {
         return body;
     }
 
-    // Prefer the highest-scoring container, breaking near-ties (>=75% of max score)
-    // in favor of the deeper/tighter container so outer wrappers don't pull in sidebars.
+    // Prefer the highest-scoring container, breaking near-ties (>=88% of max score)
+    // in favor of the deeper/tighter container (avoiding picking single subsections).
     let max_score = candidates
         .iter()
         .map(|(_, s, _)| *s)
@@ -322,7 +349,7 @@ fn pick_main_container(doc: &Document) -> NodeId {
 
     candidates
         .into_iter()
-        .filter(|(_, s, _)| *s >= max_score * 0.78)
+        .filter(|(_, s, _)| *s >= max_score * 0.88)
         .max_by(|a, b| {
             a.2.cmp(&b.2)
                 .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -334,15 +361,15 @@ fn pick_main_container(doc: &Document) -> NodeId {
 fn score_container(doc: &Document, id: NodeId) -> f64 {
     let n = doc.node(id);
     let mut score = match n.tag {
-        sym::ARTICLE => 40.0,
-        sym::MAIN => 30.0,
-        sym::SECTION => 10.0,
+        sym::ARTICLE => 50.0,
+        sym::MAIN => 40.0,
+        sym::SECTION => 5.0,
         _ => 0.0,
     };
 
     if let Some(role) = doc.get_attr(id, sym::ROLE) {
         if role.eq_ignore_ascii_case("main") || role.eq_ignore_ascii_case("article") {
-            score += 25.0;
+            score += 30.0;
         }
     }
 
@@ -354,20 +381,20 @@ fn score_container(doc: &Document, id: NodeId) -> f64 {
     )
     .to_ascii_lowercase();
 
-    for pos in ["article", "content", "post", "entry", "story", "body", "prose", "markdown"] {
+    for pos in ["article", "content", "post", "entry", "story", "body", "prose", "markdown", "mw-parser-output"] {
         if id_cls.contains(pos) {
-            score += 18.0;
+            score += 20.0;
             break;
         }
     }
-    for neg in ["nav", "sidebar", "footer", "header", "comment", "cookie", "promo", "banner", "menu", "modal", "popup", "related", "share"] {
+    for neg in ["nav", "sidebar", "footer", "header", "comment", "cookie", "promo", "banner", "menu", "modal", "popup", "related", "share", "toc", "reflist", "catlinks"] {
         if id_cls.contains(neg) {
-            score -= 45.0;
+            score -= 55.0;
             break;
         }
     }
 
-    // Text density & paragraph cadence
+    // Text density & paragraph cadence (unbounded concave scaling so full articles beat single subsections)
     let mut p_chars = 0usize;
     let mut link_chars = 0usize;
     let mut commas = 0usize;
@@ -397,13 +424,13 @@ fn score_container(doc: &Document, id: NodeId) -> f64 {
             return -10.0;
         }
         let link_density = link_chars as f64 / len.max(1) as f64;
-        return (score + (len as f64).min(2000.0) * 0.03) * (1.0 - link_density.min(0.9));
+        return (score + (len as f64).powf(0.7)) * (1.0 - link_density.min(0.9));
     }
 
     let link_density = link_chars as f64 / p_chars.max(1) as f64;
-    score += (p_count as f64) * 6.0;
-    score += (p_chars as f64).min(8000.0) * 0.05;
-    score += (commas as f64).min(60.0) * 2.0;
+    score += (p_count as f64) * 5.0;
+    score += (p_chars as f64).powf(0.75);
+    score += (commas as f64).min(120.0) * 1.5;
     score * (1.0 - link_density.min(0.85))
 }
 
@@ -444,14 +471,61 @@ fn is_boilerplate_node(doc: &Document, id: NodeId) -> bool {
         doc.class_attr(id).unwrap_or("")
     )
     .to_ascii_lowercase();
-    ["cookie-banner", "newsletter-signup", "social-share", "advertisement", "ad-slot", "comments-section"]
-        .iter()
-        .any(|pat| id_cls.contains(pat))
+    [
+        "cookie-banner",
+        "newsletter-signup",
+        "social-share",
+        "advertisement",
+        "ad-slot",
+        "comments-section",
+        "mw-editsection",
+        "mw-jump-link",
+        "navbox",
+        "catlinks",
+        "printfooter",
+        "mw-indicators",
+        "noprint",
+        "shortdescription",
+    ]
+    .iter()
+    .any(|pat| id_cls.contains(pat))
 }
 
 fn find_first_h1(doc: &Document, root: NodeId) -> Option<NodeId> {
     doc.descendants(root)
         .find(|&id| doc.node(id).kind == NodeKind::Element && doc.node(id).tag == sym::H1)
+}
+
+/// Extracts normalized text inside an inline/heading element while stripping boilerplate
+/// children (e.g. `.mw-editsection`, `<style>`, `<script>`, `aria-hidden="true"`).
+fn clean_inline_text(doc: &Document, root: NodeId) -> String {
+    fn walk(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match doc.node(id).kind {
+            NodeKind::Text => {
+                let t = doc.node_text(id);
+                if !t.is_empty() {
+                    out.push_str(t);
+                }
+            }
+            NodeKind::Element => {
+                if is_boilerplate_node(doc, id) {
+                    return;
+                }
+                for c in doc.children(id) {
+                    walk(doc, c, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut raw = String::new();
+    for c in doc.children(root) {
+        walk(doc, c, &mut raw, 0);
+    }
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,7 +571,7 @@ fn extract_content_recursive(
                         sym::H5 => 5,
                         _ => 6,
                     };
-                    let text = doc.inner_text(id);
+                    let text = clean_inline_text(doc, id);
                     if !text.is_empty() {
                         flush_section(sections, cur_heading, cur_sec_buf);
                         *cur_heading = Some((text.clone(), level));
@@ -507,7 +581,7 @@ fn extract_content_recursive(
                     }
                 }
                 sym::P => {
-                    let txt = doc.inner_text(id);
+                    let txt = clean_inline_text(doc, id);
                     if !txt.is_empty() {
                         md.push_str("\n\n");
                         for c in doc.children(id) {
@@ -544,7 +618,7 @@ fn extract_content_recursive(
                     render_article_table(doc, id, md, plain, cur_sec_buf);
                 }
                 sym::STRONG | sym::B => {
-                    let t = doc.inner_text(id);
+                    let t = clean_inline_text(doc, id);
                     if !t.is_empty() {
                         push_spaced(md, &format!("**{t}**"));
                         push_spaced(plain, &t);
@@ -552,7 +626,7 @@ fn extract_content_recursive(
                     }
                 }
                 sym::EM | sym::I => {
-                    let t = doc.inner_text(id);
+                    let t = clean_inline_text(doc, id);
                     if !t.is_empty() {
                         push_spaced(md, &format!("*{t}*"));
                         push_spaced(plain, &t);
@@ -571,7 +645,7 @@ fn extract_content_recursive(
                     }
                 }
                 sym::BLOCKQUOTE => {
-                    let t = doc.inner_text(id);
+                    let t = clean_inline_text(doc, id);
                     if !t.is_empty() {
                         quotes.push(t.clone());
                         md.push_str(&format!("\n\n> {t}\n\n"));
@@ -596,7 +670,7 @@ fn extract_content_recursive(
                     }
                 }
                 sym::A => {
-                    let text = doc.inner_text(id);
+                    let text = clean_inline_text(doc, id);
                     if let Some(href) = doc.get_attr(id, sym::HREF) {
                         if !text.is_empty() {
                             md.push_str(&format!(" [{text}]({}) ", resolve_url(base, href)));
@@ -680,7 +754,7 @@ fn render_article_table(
         for c in doc.element_children(tr) {
             let t = doc.node(c).tag;
             if t == sym::TH || t == sym::TD {
-                cells.push(doc.inner_text(c).replace('|', "\\|"));
+                cells.push(clean_inline_text(doc, c).replace('|', "\\|"));
             }
         }
         if !cells.is_empty() {

@@ -588,13 +588,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "browser_search_images",
-            "description": "Search images rapidly via Wikimedia Commons, Openverse, or across all open tabs in the Nero fleet (provider='wikimedia'|'openverse'|'fleet').",
+            "description": "Search images rapidly via Wikimedia Commons, NASA Open Images, Openverse, or across all open tabs in the Nero fleet (provider='wikimedia'|'nasa'|'openverse'|'fleet').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "limit": { "type": "integer" },
-                    "provider": { "type": "string", "enum": ["wikimedia", "openverse", "fleet"] }
+                    "provider": { "type": "string", "enum": ["wikimedia", "nasa", "openverse", "fleet"] }
                 },
                 "required": ["query"]
             }

@@ -162,6 +162,13 @@ pub async fn fetch_image_for_view(
         "Accept".into(),
         "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8".into(),
     ));
+    if url.contains("wikimedia.org") || url.contains("wikipedia.org") {
+        req.headers.push((
+            "User-Agent".into(),
+            "NeroBrowser/0.1 (https://github.com/zarya8096-max/nero-browser; agent-image-viewer)"
+                .into(),
+        ));
+    }
 
     let resp = http.fetch(&req, profile, cookies, &[]).await?;
     if resp.status >= 400 {
@@ -194,8 +201,9 @@ pub async fn fetch_image_for_view(
     })
 }
 
-/// Searches public images via Wikimedia Commons API (open, structured, no API key required)
-/// or Openverse API without opening heavy search-engine pages.
+/// Searches public images via Wikimedia Commons API (open, structured, ranked by relevance,
+/// filtered strictly to `image/*` MIME types), NASA Open Images API (`provider="nasa"`),
+/// or Openverse API (`provider="openverse"`).
 pub async fn search_web_images(
     http: &HttpClient,
     query: &str,
@@ -206,6 +214,54 @@ pub async fn search_web_images(
 ) -> Result<Vec<ImageSearchResult>> {
     let limit = limit.clamp(1, 30);
     let encoded = utf8_percent_encode(query.trim(), NON_ALPHANUMERIC).to_string();
+    let api_ua = "NeroBrowser/0.1 (https://github.com/zarya8096-max/nero-browser; agent-image-search)";
+
+    if provider.eq_ignore_ascii_case("nasa") {
+        let url = format!(
+            "https://images-api.nasa.gov/search?q={encoded}&media_type=image&page_size={limit}"
+        );
+        let mut req = FetchRequest::get(url);
+        req.headers.push(("Accept".into(), "application/json".into()));
+        req.headers.push(("User-Agent".into(), api_ua.into()));
+        let resp = http.fetch(&req, profile, cookies, &[]).await?;
+        if resp.status >= 400 {
+            return Err(NeroError::Network(format!(
+                "NASA Images API returned HTTP {}",
+                resp.status
+            )));
+        }
+        let val: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| NeroError::Serialization(format!("nasa json: {e}")))?;
+        let mut results = Vec::new();
+        if let Some(items) = val.pointer("/collection/items").and_then(|v| v.as_array()) {
+            for item in items.iter().take(limit) {
+                let data = item.get("data").and_then(|v| v.as_array()).and_then(|a| a.first());
+                let link = item.get("links").and_then(|v| v.as_array()).and_then(|a| a.first());
+                let Some(img_url) = link.and_then(|l| l.get("href")).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let title = data
+                    .and_then(|d| d.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("NASA Image")
+                    .to_string();
+                results.push(ImageSearchResult {
+                    title,
+                    image_url: img_url.to_string(),
+                    thumb_url: Some(img_url.to_string()),
+                    width: None,
+                    height: None,
+                    mime_type: Some("image/jpeg".into()),
+                    source_page: data
+                        .and_then(|d| d.get("nasa_id"))
+                        .and_then(|v| v.as_str())
+                        .map(|id| format!("https://images.nasa.gov/details/{id}")),
+                    provider: "nasa".into(),
+                });
+            }
+        }
+        return Ok(results);
+    }
 
     if provider.eq_ignore_ascii_case("openverse") {
         let url = format!(
@@ -213,7 +269,14 @@ pub async fn search_web_images(
         );
         let mut req = FetchRequest::get(url);
         req.headers.push(("Accept".into(), "application/json".into()));
+        req.headers.push(("User-Agent".into(), api_ua.into()));
         let resp = http.fetch(&req, profile, cookies, &[]).await?;
+        if resp.status >= 400 {
+            return Err(NeroError::Network(format!(
+                "Openverse API returned HTTP {} (possibly rate-limited or behind access gate; try provider='wikimedia' or 'nasa')",
+                resp.status
+            )));
+        }
         let val: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| NeroError::Serialization(format!("openverse json: {e}")))?;
         let mut results = Vec::new();
@@ -250,22 +313,35 @@ pub async fn search_web_images(
         return Ok(results);
     }
 
-    // Default: Wikimedia Commons API (fast, reliable, rich imageinfo metadata)
+    // Default: Wikimedia Commons API (honest descriptive User-Agent per Wikimedia Robot Policy,
+    // over-fetches slightly to filter strictly to image/* MIME types, sorted by official search rank).
+    let fetch_limit = (limit * 2).min(40);
     let url = format!(
-        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit={limit}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=640&format=json"
+        "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={encoded}&gsrlimit={fetch_limit}&prop=imageinfo&iiprop=url%7Csize%7Cmime&iiurlwidth=640&format=json"
     );
     let mut req = FetchRequest::get(url);
     req.headers.push(("Accept".into(), "application/json".into()));
+    req.headers.push(("User-Agent".into(), api_ua.into()));
     let resp = http.fetch(&req, profile, cookies, &[]).await?;
+    if resp.status >= 400 {
+        return Err(NeroError::Network(format!(
+            "Wikimedia Commons API returned HTTP {}",
+            resp.status
+        )));
+    }
     let val: serde_json::Value = serde_json::from_slice(&resp.body)
         .map_err(|e| NeroError::Serialization(format!("wikimedia json: {e}")))?;
 
-    let mut results = Vec::new();
+    let mut ranked: Vec<(u64, ImageSearchResult)> = Vec::new();
     if let Some(pages) = val
         .pointer("/query/pages")
         .and_then(|v| v.as_object())
     {
         for (_pid, page) in pages {
+            let rank = page
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(u64::MAX);
             let title = page
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -279,32 +355,38 @@ pub async fn search_web_images(
             else {
                 continue;
             };
+            let mime = info.get("mime").and_then(|v| v.as_str()).unwrap_or("");
+            // Exclude non-image namespace-6 files (PDFs, DjVu, videos, audio) for high search precision
+            if !mime.is_empty() && !mime.starts_with("image/") {
+                continue;
+            }
             let Some(img_url) = info.get("url").and_then(|v| v.as_str()) else {
                 continue;
             };
-            results.push(ImageSearchResult {
-                title,
-                image_url: img_url.to_string(),
-                thumb_url: info
-                    .get("thumburl")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                width: info.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
-                height: info.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
-                mime_type: info
-                    .get("mime")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                source_page: info
-                    .get("descriptionurl")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                provider: "wikimedia".into(),
-            });
+            ranked.push((
+                rank,
+                ImageSearchResult {
+                    title,
+                    image_url: img_url.to_string(),
+                    thumb_url: info
+                        .get("thumburl")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    width: info.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    height: info.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
+                    mime_type: if mime.is_empty() { None } else { Some(mime.to_string()) },
+                    source_page: info
+                        .get("descriptionurl")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    provider: "wikimedia".into(),
+                },
+            ));
         }
     }
 
-    Ok(results)
+    ranked.sort_by_key(|(rank, _)| *rank);
+    Ok(ranked.into_iter().take(limit).map(|(_, r)| r).collect())
 }
 
 /// Zero-decode pure-Rust image header parser supporting PNG, JPEG, GIF, WebP, BMP, and SVG.

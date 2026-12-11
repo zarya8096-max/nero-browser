@@ -323,3 +323,83 @@ async fn live_meta_refresh_and_windows_1256_persian_charset() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn wikipedia_multi_section_reader_title_and_edit_chrome_stripping() {
+    let fleet = BrowserFleet::new(FleetConfig::default());
+    let html = r#"<!DOCTYPE html>
+    <html lang="fa"><head>
+      <title>تخت جمشید - ویکی‌پدیا، دانشنامهٔ آزاد</title>
+      <script type="application/ld+json">
+        {"@type":"Article","name":"تخت جمشید","headline":"پایتخت تشریفاتی هخامنشیان"}
+      </script>
+    </head><body>
+      <h1 id="firstHeading">تخت جمشید</h1>
+      <div id="mw-content-text">
+        <div class="mw-parser-output">
+          <div class="shortdescription">پایتخت تشریفاتی هخامنشیان</div>
+          <p>تخت جمشید یا پارسه نام یکی از شهرهای باستانی ایران است که در استان فارس و در نزدیکی شهر مرودشت قرار دارد و طی سده‌های متمادی پایتخت تشریفاتی شاهنشاهی هخامنشی بوده است.</p>
+          <section>
+            <h2>تاریخچه<span class="mw-editsection">[<a href="/edit">ویرایش</a> | <a href="/edit-src">ویرایش متنی</a>]</span></h2>
+            <p>ساخت تخت جمشید به فرمان داریوش بزرگ در حدود سال ۵۱۸ پیش از میلاد آغاز شد و توسط خشایارشا و اردشیر یکم ادامه یافت و کاخ‌های باعظمتی همچون آپادانا و تچر ساخته شد.</p>
+          </section>
+          <section>
+            <h2>معماری و هنر<span class="mw-editsection">[<a href="/edit2">ویرایش</a>]</span></h2>
+            <p>معماری تخت جمشید ترکیبی شگفت‌انگیز از هنر ایرانی و دستاوردهای هنرمندان ملل گوناگون شاهنشاهی است. ستون‌های بلند با سرستون‌های گاو و هما، سنگ‌نگاره‌های ظریف پلکان آپادانا، سیستم آب‌رسانی زیرزمینی مهندسی‌شده و کاخ صد ستون از برجسته‌ترین آثار این مجموعهٔ جهانی محسوب می‌شوند.</p>
+          </section>
+          <div class="navbox">جعبه‌های ناوبری ویکی‌پدیا نباید وارد مقاله شوند</div>
+        </div>
+      </div>
+    </body></html>"#;
+
+    let tab = fleet
+        .create_tab_with_html("https://fa.wikipedia.org/wiki/Persepolis", html, None, false)
+        .unwrap();
+    let art = fleet.read_article(&tab.id).unwrap();
+
+    // Real #firstHeading must win over Wikidata short description headline
+    assert_eq!(art.title, "تخت جمشید");
+    // Must include lead paragraph AND both sections (never truncated to just 1 deep <section>)
+    assert!(art.plain_text.contains("پایتخت تشریفاتی شاهنشاهی هخامنشی"));
+    assert!(art.plain_text.contains("داریوش بزرگ"));
+    assert!(art.plain_text.contains("ستون‌های بلند"));
+    // Must strip MediaWiki edit chrome & navbox
+    assert!(!art.markdown.contains("ویرایش متنی"));
+    assert!(!art.markdown.contains("[ویرایش"));
+    assert!(!art.plain_text.contains("جعبه‌های ناوبری"));
+}
+
+#[tokio::test]
+async fn page_image_discovery_ranks_content_before_ui_chrome() {
+    let fleet = BrowserFleet::new(FleetConfig::default());
+    let html = r#"<!DOCTYPE html>
+    <html><body>
+      <header>
+        <img src="/static/images/icons/site-icon.svg" alt="icon" width="20" height="20">
+        <img src="/assets/brand-wordmark.svg" alt="Wikipedia" width="120" height="22">
+        <img src="/favicon.ico" alt="fav" width="16" height="16">
+      </header>
+      <main>
+        <figure>
+          <img src="https://cdn.example.org/photos/persepolis-gate.jpg" alt="دروازه ملل تخت جمشید" width="1024" height="680">
+          <figcaption>نمای دروازه ملل در طلوع آفتاب</figcaption>
+        </figure>
+        <img src="https://cdn.example.org/photos/apadana.jpg" alt="کاخ آپادانا" width="800" height="600">
+      </main>
+    </body></html>"#;
+
+    let tab = fleet
+        .create_tab_with_html("https://example.org/persepolis", html, None, false)
+        .unwrap();
+    let imgs = fleet.list_images(&tab.id, None).unwrap();
+
+    assert_eq!(imgs.len(), 5);
+    assert!(!imgs[0].is_ui_chrome);
+    assert_eq!(imgs[0].index, 0);
+    assert!(imgs[0].src.contains("persepolis-gate.jpg"));
+    assert!(!imgs[1].is_ui_chrome);
+    assert!(imgs[1].src.contains("apadana.jpg"));
+    assert!(imgs[2].is_ui_chrome);
+    assert!(imgs[3].is_ui_chrome);
+    assert!(imgs[4].is_ui_chrome);
+}
