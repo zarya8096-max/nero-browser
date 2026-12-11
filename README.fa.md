@@ -1,0 +1,154 @@
+<div dir="rtl">
+
+# 🚀 Nero Browser — مرورگر فوق‌سبک Rust مخصوص ربات‌ها و ایجنت‌های هوش مصنوعی
+
+**[English README](README.md)** | **فارسی**
+
+**هزاران تب همزمان، با مصرف رم زیر ۱ گیگابایت — همراه با کیفیت، ساختار و پروتکل‌های کرومیوم.**
+
+[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Protocol](https://img.shields.io/badge/CDP-v1.3%20%2B%20MCP-blue.svg)](docs/CDP_COMPATIBILITY.md)
+[![Tests](https://img.shields.io/badge/tests-32%20passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+---
+
+## 🎯 چرا Nero Browser ساخته شد؟
+
+مرورگرهای معمولی مثل Chromium / Chrome برای نمایش گرافیک ۶۰ فریم‌برثانیه روی مانیتور انسان طراحی شده‌اند؛ بنابراین هر تب به‌طور میانگین **۱۵۰ تا ۴۰۰ مگابایت رم** مصرف می‌کند (پروسه Blink، یک V8 Isolate کامل، بافرهای گرافیکی Skia و درخت‌های سنگین DOM). اگر بخواهید فقط **۱٬۰۰۰ تب همزمان** با کرومیوم باز کنید به **بیش از ۱۵۰ گیگابایت رم** نیاز دارید!
+
+اما ربات‌ها و ایجنت‌های هوش مصنوعی نیازی به رندر ۴K روی کارت گرافیک ندارند؛ آن‌ها به **هوش، ساختار و استانداردهای کرومیوم** در مقیاس بالا نیاز دارند:
+
+- ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در کمتر از ۱۰۰ مگابایت رم واقعی (OS RSS)**
+- ✅ **کنترلر سخت سقف رم (`--max-memory-mb 900`)** با رصد لحظه‌ای RSS سیستم‌عامل
+- ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در ۱۴ دامنه + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
+- ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۰ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision!)
+- ✅ **مقاله‌خوان فوق‌سریع + جست‌وجو و مشاهده کم‌مصرف تصاویر**
+
+---
+
+## 📊 بنچمارک واقعی (اندازه‌گیری OS RSS زنده)
+
+تست‌شده روی صفحات کامل HTML5 (هر صفحه شامل CSS، JSON-LD، OpenGraph، فرم جستجو، جدول، المان‌های مخفی `display: none` و ۲۹ المان تعاملی `@ref`):
+
+| تعداد تب باز همزمان | مصرف رم واقعی (OS RSS) | میانگین رم هر تب | تقسیم لایه‌ها (Hot / Warm / LZ4-Frozen) | درصد از سقف ۹۰۰ MB | وضعیت |
+|---:|---:|---:|---|---:|:---:|
+| **1,000 تب** | **26.72 MB** | ~20 KB | 20 / 126 / 854 | **3.0%** | ✅ زیر ۱ گیگ |
+| **2,000 تب** | **37.91 MB** | 15.66 KB | 30 / 126 / 1,844 | **4.2%** | ✅ زیر ۱ گیگ |
+| **5,000 تب** | **67.79 MB** | 12.36 KB | 32 / 129 / 4,839 | **7.5%** | ✅ زیر ۱ گیگ |
+| **10,000 تب** | **94.71 MB** | **9.04 KB** | 32 / 129 / 9,839 | **10.5%** | ✅ زیر ۱ گیگ |
+
+> سرعت ساخت و پارس تب‌ها به **۴۷۱ تب در ثانیه** (حتی در بیلد Debug روی ARM64) و زمان اجرای کوئری جاوااسکریپت روی DOM به **۱.۷ میلی‌ثانیه** می‌رسد.
+
+---
+
+## 🧠 چطور چنین مصرف رم پایینی ممکن است؟ (۵ ستون معماری)
+
+1. **Flat Arena DOM (درخت DOM مسطح در ۳ بافر پیوسته):** کل ساختار یک صفحه وب بدون پوینترهای سنگین و هزاران Allocation جداگانه، فقط داخل `nodes`، `attrs` و `text_slab` ذخیره می‌شود.
+2. **Global String Interner (اینترن سراسری رشته‌ها):** تگ‌ها و ویژگی‌های پرتکرار مثل `div`, `a`, `class`, `href`, `aria-label` در کل ناوگان تب‌ها فقط **یک بار** با شناسه ۴ بایتی ذخیره می‌شوند (~۸۹ مگابایت صرفه‌جویی در ۱۰ هزار تب).
+3. **چرخه عمر سه‌لایه هوشمند (`Hot → Warm → LZ4 Frozen`):**
+   - **Hot:** DOM + Style + Layout + AXTree آماده (حداکثر چند ده تب فعال).
+   - **Warm:** فقط Arena DOM (Layout و AXTree هنگام نیاز زیر چند میلی‌ثانیه بازسازی می‌شوند).
+   - **Frozen:** کل DOM با کدک Pure-Rust LZ4 فشرده شده و به **۳ تا ۱۲ کیلوبایت** می‌رسد و روی هر درخواست به‌صورت شفاف و خودکار بیدار می‌شود!
+4. **موتور جاوااسکریپت با ۰ بایت رم در حالت Idle:** به‌جای نگه داشتن هزاران V8 Isolate در رم، موتور `nero-js` فقط لحظه اجرا به تب متصل می‌شود و پس از ثبت تغییرات DOM، `localStorage` و کوکی‌ها، حافظه‌اش کاملاً آزاد می‌شود.
+5. **کَش‌های اشتراکی با سقف سخت:** استایل‌شیت‌های مشترک با SHA-256 یک بار پارس می‌شوند و کَش تصاویر (`BoundedImageCache`) سقف سخت **۱۶ مگابایت** روی کل ناوگان دارد.
+
+---
+
+## ✨ قابلیت‌های کلیدی
+
+### 1. دقت و سازگاری در سطح کرومیوم
+- **پارسر HTML5 و انکدینگ فارسی/جهانی:** پشتیبانی از ۱۴۰+ انتیتی HTML5 (از جمله نیم‌فاصله `&zwnj;`)، دیکودر Pure-Rust برای **UTF-8 / Windows-1252 / Windows-1256 (سایت‌های قدیمی فارسی)**، ریدایرکت خودکار `<meta http-equiv="refresh">` و رفتار دقیق فرم‌ها (`<select>`، گروه رادیوها، `<fieldset disabled>` و `[inert]`).
+- **موتور CSS3/4 و Layout بدون GPU:** پشتیبانی از متغیرهای CSS (`--var` / `var()`), کلاس‌های Escapeشده **Tailwind** (مثل `.w-1\/2`), `calc()`، `rgb()/rgba()/hsl()`، `@media`، `box-sizing`، Containing Block واقعی برای `position: absolute/fixed/relative`، چیدمان افقی جدول و `display: grid`، تشخیص دقیق `.sr-only` و اسکرین‌شات PNG/SVG بدون نیاز به GPU/Skia.
+- **درخت دسترسی کرومیوم (`AXTree`) و شناسه‌های `@e1`:** خروجی استاندارد `Accessibility.getFullAXTree` همراه با `AccName 1.2` و `aria-describedby` برای کاهش ۹۰ درصدی مصرف توکن LLM.
+- **موتور جاوااسکریپت ES6+ امن (`nero-js`):** پشتیبانی از `this`، Function Hoisting، Destructuring، Spread، `switch`، `do..while`، `Map`/`Set`، `Promise.resolve().then()`، `addEventListener`، و محافظ عمق بازگشت و بودجه گام برای جلوگیری از کرش روی اسکریپت‌های مخرب.
+- **استک شبکه TLS 1.3 با پروفایل Chrome 134:** ترتیب دقیق هدرهای کروم (`Sec-CH-UA`, `Sec-Fetch-*`)، کوکی‌جار ایزوله RFC 6265 برای هر `BrowserContext`، دیکودر Pure-Rust `gzip`/`deflate` و قوانین مسدودسازی/ماک درخواست‌ها.
+
+### 2. ابزارهای تخصصی ایجنت‌های هوش مصنوعی
+- **مقاله‌خوان فوق‌سریع (`Readability`) + خواندن موازی دسته‌ای:** حذف خودکار منوها، سایدبارها و تبلیغات مستقیم از روی Arena DOM، استخراج عنوان، نویسنده، زمان مطالعه، تخمین توکن LLM، جداول GFM Markdown، لیست‌ها، بلوک‌های کد، نقل‌قول‌ها و پشتیبانی از `articleBody` در JSON-LD برای صفحات SPA.
+- **مشاهده و جست‌وجوی کم‌مصرف تصاویر (Multimodal Vision):** کشف همه تصاویر صفحه بدون مصرف رم پیکسل، خواندن ابعاد `PNG / JPEG / GIF / WebP / BMP / SVG` مستقیم از هدر باینری، جست‌وجو از طریق Wikimedia Commons، Openverse یا در کل تب‌های باز (`provider=fleet`) و ارسال بلوک بومی `type: "image"` در MCP تا مدل‌های Vision عکس را مستقیماً ببینند.
+- **تشخیص غیرفعال دیوارهای کپچا (Human-in-the-Loop):** در صورت برخورد با چالش‌های انسانی (reCAPTCHA، hCaptcha، Turnstile، Altcha)، عملیات خودکار متوقف شده و وضعیت `human_handoff_required: true` گزارش می‌شود تا کاربر انسانی آن را تکمیل کند.
+- **پل ترکیبی اختیاری کرومیوم (`--chromium-bridge`):** ۹۹.۵٪ تب‌ها با ~۱۰ کیلوبایت در Nero اجرا می‌شوند و در صورت نیاز به یک صفحه سنگین WebGL/Canvas، می‌توان همان یک تب را به یک ورکر Chromium واقعی Escalate کرد.
+
+### 3. چهار رابط آماده برای هر نوع اکوسیستم
+- **Chrome DevTools Protocol (CDP v1.3):** سازگار با Playwright، Puppeteer و ابزارهای CDP روی `/json/version` و `ws://.../devtools/browser`.
+- **Native MCP Server (۲۰ ابزار):** هم روی `stdio` (`nero-browser mcp`) برای Claude/Cursor/Antigravity/Codex و هم روی HTTP (`POST /mcp`).
+- **REST API + متریک‌های Prometheus (`/metrics`) + داشبورد زنده (`/`):** رصد لحظه‌ای رم، لایه‌های تب‌ها، تست استرس ۱٬۰۰۰ تب و بازرسی AXTree مستقیم از مرورگر.
+
+---
+
+## ⚡ شروع سریع (Quick Start)
+
+### نصب و بیلد از سورس
+```bash
+git clone https://github.com/zarya8096-max/nero-browser.git
+cd nero-browser
+cargo build --release --bin nero-browser
+```
+
+### اجرای بنچمارک ۵٬۰۰۰ تب زیر ۱ گیگابایت رم
+```bash
+./target/release/nero-browser bench --tabs 5000 --budget-mb 900
+```
+
+### اجرای سرور کامل (Dashboard + CDP v1.3 + REST API + HTTP MCP + Prometheus)
+```bash
+./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900
+```
+
+### استفاده سریع از خط فرمان (CLI)
+```bash
+# خواندن سریع و تمیز یک مقاله به‌صورت Markdown
+nero-browser read https://example.com
+
+# استخراج المان‌های تعاملی (@e1, @e2, ...)
+nero-browser fetch https://example.com --format interactive
+
+# کشف و فیلتر تصاویر یک صفحه بدون مصرف رم پیکسل
+nero-browser images https://example.com --query chart
+
+# جست‌وجوی سریع عکس
+nero-browser img-search "persian architecture" --limit 5
+
+# اجرای جاوااسکریپت روی DOM صفحه
+nero-browser eval https://example.com "document.title"
+```
+
+### اتصال به ایجنت‌های AI از طریق MCP
+فایل کانفیگ آماده در [examples/mcp_config.json](examples/mcp_config.json):
+```json
+{
+  "mcpServers": {
+    "nero-browser": {
+      "command": "nero-browser",
+      "args": ["mcp", "--max-memory-mb", "900"]
+    }
+  }
+}
+```
+
+---
+
+## 📦 ساختار ۱۱ ماژول (Rust Workspace)
+
+| ماژول | وظیفه |
+|---|---|
+| `nero-core` | اینترنر سراسری رشته‌ها، فشرده‌ساز Pure-Rust LZ4، مانیتور RSS و پروفایل‌های Chrome 134 |
+| `nero-dom` | Flat Arena DOM، پارسر HTML5، دیکودر ۱۴۰+ Entity و اسنپ‌شات باینری |
+| `nero-style` | پارسر و سلکتور CSS3/4، متغیرهای CSS، Tailwind escapes، کَش اشتراکی SHA-256 |
+| `nero-layout` | موتور Layout بدون GPU، Containing Block، Grid/Table و رندرر PNG/SVG |
+| `nero-ax` | درخت دسترسی کرومیوم AXTree، AccName 1.2، مقاله‌خوان Readability و تشخیص‌گر Gate |
+| `nero-js` | موتور جاوااسکریپت ES6+ با ۰ بایت رم در حالت Idle و بایندینگ کامل DOM/BOM |
+| `nero-net` | کلاینت async HTTP/1.1 + TLS 1.3، کوکی‌جار RFC 6265، دیکودر gzip/Windows-1256، کَش ۱۶MB تصاویر |
+| `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، کنترلر سقف رم و پل Chromium |
+| `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در ۱۴ دامنه |
+| `nero-mcp` | سرور بومی Model Context Protocol با ۲۰ ابزار و پشتیبانی Vision |
+| `nero-cli` | باینری `nero-browser`، REST API، داشبورد زنده و بنچمارکر |
+
+---
+
+## 📄 لایسنس
+
+متن‌باز تحت لایسنس **MIT** — جزئیات در [LICENSE](LICENSE).
+
+</div>

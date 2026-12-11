@@ -1,5 +1,7 @@
 # Nero Browser
 
+**English** | **[فارسی (Persian)](README.fa.md)**
+
 **Ultra-lightweight Rust browser engine built specifically for AI agents & bots.**  
 Open **thousands of concurrent tabs strictly under 1 GB RAM** — while keeping **Chromium-grade DOM, CSS layout, Accessibility Tree, JavaScript, Chrome DevTools Protocol (CDP v1.3), and native MCP**.
 
