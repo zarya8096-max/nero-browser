@@ -67,6 +67,26 @@ enum Commands {
         url: String,
         expression: String,
     },
+    /// Ultra-fast Readability article reader (strips ads/nav/chrome and prints clean Markdown or JSON)
+    Read {
+        url: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover and optionally filter all images on a page without decoding pixel buffers
+    Images {
+        url: String,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Fast public image search (Wikimedia Commons or Openverse)
+    ImgSearch {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long, default_value = "wikimedia")]
+        provider: String,
+    },
 }
 
 fn parse_device(d: &str) -> BrowserProfile {
@@ -172,6 +192,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let fleet = BrowserFleet::new(FleetConfig::default());
             let tab = fleet.create_tab(Some(&url), None).await?;
             let res = fleet.eval_js(&tab.id, &expression)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Read { url, json } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let tab = fleet.create_tab(Some(&url), None).await?;
+            let gate = fleet.check_gate(&tab.id)?;
+            if gate.gated {
+                eprintln!(
+                    "Access gate detected ({:?}): {} — human verification required.",
+                    gate.provider,
+                    gate.reason.unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let art = fleet.read_article(&tab.id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&art)?);
+            } else {
+                println!("# {}\n", art.title);
+                if let Some(by) = &art.byline {
+                    println!("By: {by}");
+                }
+                println!(
+                    "Words: {} | Reading time: ~{}s | Est. LLM tokens: {}\n",
+                    art.word_count, art.reading_time_sec, art.estimated_tokens
+                );
+                println!("{}", art.markdown);
+            }
+        }
+        Commands::Images { url, query } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let tab = fleet.create_tab(Some(&url), None).await?;
+            let imgs = fleet.list_images(&tab.id, query.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&imgs)?);
+        }
+        Commands::ImgSearch {
+            query,
+            limit,
+            provider,
+        } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let res = fleet.search_images(&query, limit, &provider).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }

@@ -30,8 +30,9 @@ async fn mcp_agent_tool_flow() {
     )
     .await
     .unwrap();
-    assert!(list.result.unwrap()["tools"].as_array().unwrap().len() >= 14);
+    assert!(list.result.unwrap()["tools"].as_array().unwrap().len() >= 20);
 
+    let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
     let open = handle_mcp_request(
         &fleet,
         McpRequest {
@@ -42,7 +43,7 @@ async fn mcp_agent_tool_flow() {
                 "name": "browser_open",
                 "arguments": {
                     "url": "https://mcp.nero.local",
-                    "html": "<html><head><title>MCP Test</title></head><body><button>Go</button></body></html>"
+                    "html": format!("<html><head><title>MCP Test</title></head><body><article><h1>Hello</h1><p>Clean readable body text for agent ingestion.</p><img src=\"{tiny_png}\" alt=\"Demo Icon\"></article><button>Go</button></body></html>")
                 }
             }),
         },
@@ -69,4 +70,24 @@ async fn mcp_agent_tool_flow() {
     .unwrap();
     let snap_text = snap.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
     assert!(snap_text.contains("[@e1] button \"Go\""));
+
+    // Verify native multimodal MCP image content block for Vision agents
+    let view = handle_mcp_request(
+        &fleet,
+        McpRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(5)),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "browser_view_image",
+                "arguments": { "tab_id": tab_id, "index": 0 }
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let content = view.result.unwrap()["content"].as_array().unwrap().clone();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
 }

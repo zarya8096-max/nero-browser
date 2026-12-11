@@ -34,4 +34,4 @@ Nero Browser exposes standard Chromium discovery endpoints and WebSocket JSON-RP
 | **Emulation** | `setDeviceMetricsOverride`, `setUserAgentOverride`, `setTimezoneOverride`, `setLocaleOverride` |
 | **Storage** | `getCookies`, `setCookies`, `clearDataForOrigin` |
 | **Performance** | `enable`, `disable`, `getMetrics` (live RSS, budget, Hot/Warm/Frozen tab counts) |
-| **Nero** *(Agent Extension)* | `getMemoryReport`, `bulkCreateTabs`, `freezeTab`, `thawTab`, `freezeIdle`, `getAgentSnapshot`, `act`, `extract`, `escalateTab` |
+| **Nero** *(Agent Extension)* | `getMemoryReport`, `bulkCreateTabs`, `freezeTab`, `thawTab`, `freezeIdle`, `getAgentSnapshot`, `act`, `extract`, `readArticle`, `batchReadArticles`, `listImages`, `viewImage`, `searchImages`, `checkGate`, `escalateTab` |

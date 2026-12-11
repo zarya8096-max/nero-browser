@@ -23,7 +23,10 @@ AI agents and bots don't need 4K video compositors — they need **Chromium's in
 - **Zero-Idle-RAM Pooled JavaScript (`nero-js`)**: real ECMAScript + live DOM/BOM (`document`, `window`, `navigator` Chrome 134 profile, `localStorage`, `sessionStorage`, `classList`, `getBoundingClientRect`, `console`) with **0 bytes retained per idle tab**
 - **Chromium 134 Network Stack (`nero-net`)**: async HTTP/1.1 + TLS 1.3 (`rustls`), exact Chrome 134 header ordering & Client Hints (`Sec-CH-UA`, `Sec-Fetch-*`), RFC 6265 cookie jar per isolated `BrowserContext`, pure-Rust gzip/deflate, request blocking/mocking, shared subresource cache
 - **Drop-In Chrome DevTools Protocol (CDP v1.3)**: `/json/version`, `/json/list`, `/json/new`, WebSocket `/devtools/browser` & `/devtools/page/:id` across **14 CDP domains**
-- **Native Model Context Protocol (MCP)**: 14 agent tools over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
+- **Ultra-Fast Readability Article Reader (`nero-ax::reader`)**: strips nav/ads/sidebars directly from the flat Arena DOM in microseconds (extracting clean Markdown, structured sections, reading time, LLM token count, quotes, code blocks, author & inline images) + parallel multi-URL batch reader (`POST /v1/articles/read`) with zero retained DOM bloat
+- **Zero-Decode Multimodal Image Viewer & Search (`nero-net::images`)**: discovers all `<img>`, `<picture>`, `srcset`, `<figure>`, and `og:image` entries with **0 pixel RAM**, parses PNG/JPEG/GIF/WebP/BMP/SVG dimensions straight from raw headers, searches images via Wikimedia Commons, Openverse, or across all open/frozen fleet tabs (`provider=fleet`), serves native MCP `{ "type": "image" }` multimodal blocks for Vision LLMs, and enforces a strict **16 MiB bounded global LRU image cache**
+- **Passive Access-Gate Detection & Human Handoff (`nero-ax::gate`)**: detects CAPTCHA/human-verification gates (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) and halts cleanly with `human_handoff_required: true` instead of attempting automated bypass
+- **Native Model Context Protocol (MCP)**: 20 agent tools (including multimodal image viewing) over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
 - **Optional Tier-4 Hybrid Chromium Escalation Bridge (`--chromium-bridge`)**: run 99.5% of tabs at ~10 KB each in Nero, and seamlessly escalate rare WebGL/heavy-SPA tabs to a pooled real Chromium worker with cookie & DOM sync!
 
 ---
@@ -124,6 +127,15 @@ nero-browser fetch https://example.com --format interactive
 # Structured JSON intelligence (Markdown, OpenGraph, JSON-LD, forms, tables, links)
 nero-browser fetch https://example.com --format extract
 
+# Ultra-fast Readability article reader
+nero-browser read https://example.com
+
+# Discover & filter images on a page without decoding pixel buffers
+nero-browser images https://example.com --query logo
+
+# Search public images rapidly (Wikimedia Commons / Openverse)
+nero-browser img-search "rust crab" --limit 5
+
 # Execute JS with live DOM + Chromium 134 navigator bindings
 nero-browser eval https://example.com "JSON.stringify({ title: document.title, links: document.links.length })"
 ```
@@ -150,6 +162,12 @@ nero-browser serve --port 9222 --max-memory-mb 900 \
 | `POST /v1/tabs/:id/act` | Act by `@ref`, CSS selector, or `(x, y)`: `click`, `type`, `select`, `press`, `scroll` |
 | `POST /v1/tabs/:id/eval` | Run sandboxed JS with live DOM & BOM bindings |
 | `GET /v1/tabs/:id/extract` | Extract Markdown, OpenGraph, JSON-LD, headings, links, forms, tables |
+| `GET /v1/tabs/:id/article` | Ultra-fast Readability article extraction + passive access-gate check |
+| `POST /v1/articles/read` | Parallel zero-bloat batch article reader across multiple URLs |
+| `GET /v1/tabs/:id/images?q=...` | Discover & filter page images without allocating pixel memory |
+| `GET /v1/tabs/:id/images/:idx` | View image metadata + base64 (or `?raw=1` binary) via 16 MiB LRU cache |
+| `GET /v1/images/search?q=...` | Search images via `wikimedia`, `openverse`, or `fleet` (all open tabs) |
+| `GET /v1/tabs/:id/gate` | Passive CAPTCHA / human-verification gate check for clean human handoff |
 | `GET /v1/tabs/:id/screenshot?format=png\|svg` | Render lightweight wireframe screenshot with `@ref` overlays |
 | `POST /v1/tabs/:id/freeze` / `thaw` | Manual LZ4 freeze/thaw |
 | `POST /v1/tabs/:id/escalate` | Escalate tab through Hybrid Chromium Bridge |

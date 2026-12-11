@@ -158,3 +158,98 @@ async fn two_thousand_tabs_stay_strictly_under_one_gigabyte() {
     assert!(snap.text.contains("Open 1500"));
     assert_eq!(fleet.tab_info(target).unwrap().tier, TabTier::Hot);
 }
+
+#[tokio::test]
+async fn fast_article_reader_image_viewer_fleet_search_and_gate_handoff() {
+    let fleet = BrowserFleet::new(FleetConfig::default());
+
+    // Valid 1x1 PNG encoded as data: URL
+    let tiny_png_data_url =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+    let article_html = format!(
+        r#"<!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <title>Fast Reading Benchmark — Nero Blog</title>
+          <meta name="author" content="Nero Team">
+          <meta property="og:image" content="{tiny_png_data_url}">
+        </head>
+        <body>
+          <nav><a href="/">Home</a><a href="/pricing">Pricing</a></nav>
+          <aside class="sidebar"><p>Buy ads here!</p></aside>
+          <article>
+            <h1>Reading 100 Articles Per Second in Rust</h1>
+            <p>Nero Browser extracts clean articles directly from its flat arena DOM, skipping heavyweight layout and GPU compositing for instant agent ingestion.</p>
+            <figure>
+              <img src="{tiny_png_data_url}" alt="Rust Memory Graph" width="1" height="1">
+              <figcaption>Peak RSS stays under 100 MB</figcaption>
+            </figure>
+            <blockquote>Zero pixel allocation until an agent explicitly views an image.</blockquote>
+          </article>
+        </body>
+        </html>"#
+    );
+
+    let tab = fleet
+        .create_tab_with_html("https://blog.nero.local/fast-read", &article_html, None, true)
+        .unwrap();
+
+    // 1. Ultra-fast Readability article extraction (auto-thaws frozen tab)
+    let art = fleet.read_article(&tab.id).unwrap();
+    assert_eq!(art.title, "Reading 100 Articles Per Second in Rust");
+    assert_eq!(art.byline.as_deref(), Some("Nero Team"));
+    assert!(art.markdown.contains("flat arena DOM"));
+    assert!(!art.markdown.contains("Buy ads here"));
+    assert_eq!(art.quotes.len(), 1);
+    assert_eq!(art.images.len(), 1);
+
+    // 2. Discover & filter images + view via bounded LRU cache
+    let imgs = fleet.list_images(&tab.id, Some("memory")).unwrap();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0].alt, "Rust Memory Graph");
+
+    let viewed1 = fleet.view_image(Some(&tab.id), "0", true).await.unwrap();
+    assert_eq!(viewed1.meta.format, "png");
+    assert_eq!(viewed1.meta.width, Some(1));
+    assert_eq!(viewed1.meta.height, Some(1));
+    assert!(!viewed1.from_cache);
+    assert!(viewed1.base64.is_some());
+
+    // Second view hits the 16MB bounded LRU cache
+    let viewed2 = fleet.view_image(Some(&tab.id), "0", false).await.unwrap();
+    assert!(viewed2.from_cache);
+
+    // 3. Fleet-wide image search across open/frozen tabs
+    fleet.freeze_tab(&tab.id).unwrap();
+    let found = fleet.search_images("Memory Graph", 5, "fleet").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].provider, "fleet");
+
+    // 4. Parallel batch article reading
+    let batch = fleet
+        .batch_read_articles(
+            vec![
+                "data:text/html,<article><h1>One</h1><p>First article body with enough words to score cleanly as readable content.</p></article>".into(),
+                "data:text/html,<article><h1>Two</h1><p>Second article body extracted concurrently with zero retained DOM bloat.</p></article>".into(),
+            ],
+            4,
+        )
+        .await;
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|b| b.ok && b.article.is_some()));
+
+    // 5. Passive access-gate detection (never bypasses — flags human handoff)
+    let gated_tab = fleet
+        .create_tab_with_html(
+            "https://gated.local",
+            "<html><head><title>Just a moment...</title></head><body><div class='cf-turnstile'></div></body></html>",
+            None,
+            false,
+        )
+        .unwrap();
+    let gate = fleet.check_gate(&gated_tab.id).unwrap();
+    assert!(gate.gated);
+    assert!(gate.human_handoff_required);
+    assert_eq!(gate.provider.as_deref(), Some("Cloudflare Turnstile"));
+}

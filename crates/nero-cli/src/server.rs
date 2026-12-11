@@ -42,6 +42,13 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/v1/tabs/:id/snapshot", get(snapshot_tab))
         .route("/v1/tabs/:id/axtree", get(axtree_tab))
         .route("/v1/tabs/:id/extract", get(extract_tab))
+        .route("/v1/tabs/:id/article", get(article_tab))
+        .route("/v1/tabs/:id/images", get(images_tab))
+        .route("/v1/tabs/:id/images/:idx", get(view_tab_image))
+        .route("/v1/tabs/:id/gate", get(gate_tab))
+        .route("/v1/articles/read", post(batch_read_articles))
+        .route("/v1/images/search", get(search_images))
+        .route("/v1/images/view", post(view_any_image))
         .route("/v1/tabs/:id/eval", post(eval_tab))
         .route("/v1/tabs/:id/act", post(act_tab))
         .route("/v1/tabs/:id/screenshot", get(screenshot_tab))
@@ -295,6 +302,128 @@ async fn extract_tab(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let ext = st.fleet.extract(&id).map_err(api_err)?;
     Ok(Json(serde_json::to_value(ext).unwrap()))
+}
+
+async fn article_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let gate = st.fleet.check_gate(&id).map_err(api_err)?;
+    let art = st.fleet.read_article(&id).map_err(api_err)?;
+    Ok(Json(json!({ "gate": gate, "article": art })))
+}
+
+#[derive(Deserialize)]
+struct BatchArticlesReq {
+    urls: Vec<String>,
+    #[serde(default = "default_conc")]
+    concurrency: usize,
+}
+fn default_conc() -> usize {
+    8
+}
+
+async fn batch_read_articles(
+    State(st): State<AppState>,
+    Json(req): Json<BatchArticlesReq>,
+) -> Json<Value> {
+    let items = st.fleet.batch_read_articles(req.urls, req.concurrency).await;
+    Json(json!({ "count": items.len(), "articles": items }))
+}
+
+#[derive(Deserialize)]
+struct ImageQuery {
+    q: Option<String>,
+}
+
+async fn images_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ImageQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let imgs = st.fleet.list_images(&id, q.q.as_deref()).map_err(api_err)?;
+    Ok(Json(json!({ "count": imgs.len(), "images": imgs })))
+}
+
+#[derive(Deserialize)]
+struct ViewImgQuery {
+    raw: Option<u8>,
+}
+
+async fn view_tab_image(
+    State(st): State<AppState>,
+    Path((id, idx)): Path<(String, usize)>,
+    Query(q): Query<ViewImgQuery>,
+) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    let viewed = st
+        .fleet
+        .view_image(Some(&id), &idx.to_string(), true)
+        .await
+        .map_err(api_err)?;
+    if q.raw == Some(1) {
+        use base64::Engine;
+        let bytes = viewed
+            .base64
+            .as_deref()
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+            .unwrap_or_default();
+        return Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, viewed.meta.mime_type)],
+            bytes,
+        )
+            .into_response());
+    }
+    Ok(Json(serde_json::to_value(viewed).unwrap()).into_response())
+}
+
+#[derive(Deserialize)]
+struct ViewAnyImgReq {
+    url: String,
+    #[serde(default = "default_b64")]
+    include_base64: bool,
+}
+fn default_b64() -> bool {
+    true
+}
+
+async fn view_any_image(
+    State(st): State<AppState>,
+    Json(req): Json<ViewAnyImgReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let viewed = st
+        .fleet
+        .view_image(None, &req.url, req.include_base64)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(serde_json::to_value(viewed).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct SearchImgQuery {
+    q: String,
+    limit: Option<usize>,
+    provider: Option<String>,
+}
+
+async fn search_images(
+    State(st): State<AppState>,
+    Query(q): Query<SearchImgQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let items = st
+        .fleet
+        .search_images(&q.q, q.limit.unwrap_or(10), q.provider.as_deref().unwrap_or("wikimedia"))
+        .await
+        .map_err(api_err)?;
+    Ok(Json(json!({ "count": items.len(), "results": items })))
+}
+
+async fn gate_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let gate = st.fleet.check_gate(&id).map_err(api_err)?;
+    Ok(Json(serde_json::to_value(gate).unwrap()))
 }
 
 #[derive(Deserialize)]

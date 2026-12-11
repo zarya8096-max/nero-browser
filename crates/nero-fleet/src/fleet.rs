@@ -1,20 +1,40 @@
 use crate::bridge::ChromiumBridge;
 use crate::tab::{ActionResult, AgentAction, HistoryEntry, Tab, TabInfo, TabPayload, TabTier};
-use nero_ax::{AXNode, AgentSnapshot, PageExtract, SnapshotMode};
+use nero_ax::{
+    detect_access_gate, extract_article, extract_page_images, AXNode, AgentSnapshot, Article,
+    GateReport, PageExtract, PageImage, SnapshotMode,
+};
 use nero_core::{
     BrowserProfile, MemoryBudget, MemoryPressure, MemoryReport, NeroError, Result, SystemMemory,
 };
-use nero_dom::NodeId;
+use nero_dom::{parse_html, NodeId};
 use nero_js::{ConsoleEntry, EvalResult};
 use nero_layout::BoxModel;
-use nero_net::{Cookie, CookieJar, FetchRequest, HttpClient, NetworkEntry, ResourceRule};
+use nero_net::{
+    fetch_image_for_view, search_web_images, BoundedImageCache, Cookie, CookieJar, FetchRequest,
+    HttpClient, ImageSearchResult, NetworkEntry, ResourceRule, ViewedImage,
+};
 use nero_style::{query_selector, query_selector_all, SharedStylesheetCache};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchArticleResult {
+    pub url: String,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article: Option<Article>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
@@ -70,6 +90,7 @@ impl BrowserContext {
 pub struct BrowserFleet {
     pub config: RwLock<FleetConfig>,
     pub http: Arc<HttpClient>,
+    pub image_cache: Arc<BoundedImageCache>,
     pub bridge: Option<Arc<ChromiumBridge>>,
     contexts: RwLock<HashMap<String, Arc<BrowserContext>>>,
     tabs: RwLock<HashMap<String, Arc<Mutex<Tab>>>>,
@@ -94,6 +115,7 @@ impl BrowserFleet {
         Arc::new(Self {
             config: RwLock::new(config),
             http: Arc::new(HttpClient::new()),
+            image_cache: Arc::new(BoundedImageCache::default()),
             bridge,
             contexts: RwLock::new(contexts),
             tabs: RwLock::new(HashMap::with_capacity(2048)),
@@ -412,6 +434,214 @@ impl BrowserFleet {
         };
         self.enforce_memory_budget();
         Ok(ext)
+    }
+
+    /// Ultra-fast Readability article extraction directly from the tab's Arena DOM
+    /// (skips full CSS layout calculation for maximum speed and minimal RAM).
+    pub fn read_article(&self, tab_id: &str) -> Result<Article> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        let url = t.url.clone();
+        let doc = t.doc_ref()?;
+        Ok(extract_article(doc, &url))
+    }
+
+    /// Parallel zero-bloat batch article reader: concurrently fetches and extracts
+    /// multiple article URLs with bounded concurrency, discarding DOMs immediately after extraction.
+    pub async fn batch_read_articles(
+        &self,
+        urls: Vec<String>,
+        max_concurrency: usize,
+    ) -> Vec<BatchArticleResult> {
+        let sem = Arc::new(Semaphore::new(max_concurrency.clamp(1, 32)));
+        let ctx = self
+            .get_context("default")
+            .expect("default context always exists");
+        let profile = ctx.profile.read().clone();
+        let cookies = Arc::clone(&ctx.cookies);
+        let http = Arc::clone(&self.http);
+
+        let mut handles = Vec::with_capacity(urls.len());
+        for url in urls {
+            let permit = Arc::clone(&sem);
+            let http = Arc::clone(&http);
+            let profile = profile.clone();
+            let cookies = Arc::clone(&cookies);
+            handles.push(tokio::spawn(async move {
+                let _p = permit.acquire_owned().await;
+                let t0 = std::time::Instant::now();
+                let req = FetchRequest::get(&url);
+                match http.fetch(&req, &profile, &cookies, &[]).await {
+                    Ok(resp) => {
+                        let html = resp.text();
+                        let doc = parse_html(&html);
+                        let gate = detect_access_gate(&doc, Some(resp.status));
+                        let article = if gate.gated {
+                            None
+                        } else {
+                            Some(extract_article(&doc, &resp.final_url))
+                        };
+                        BatchArticleResult {
+                            url: resp.final_url,
+                            ok: !gate.gated,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            article,
+                            gate: Some(gate),
+                            error: None,
+                        }
+                    }
+                    Err(e) => BatchArticleResult {
+                        url,
+                        ok: false,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        article: None,
+                        gate: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            }));
+        }
+
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(item) = h.await {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// Passively checks whether a tab is gated by a CAPTCHA or human-verification challenge.
+    /// Never attempts to solve or bypass — reports clean human-handoff status.
+    pub fn check_gate(&self, tab_id: &str) -> Result<GateReport> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let last_status = t.network_log.back().map(|n| n.status);
+        let doc = t.doc_ref()?;
+        Ok(detect_access_gate(doc, last_status))
+    }
+
+    /// Discovers all images (`<img>`, `<picture>`, `srcset`, `<figure>`, `og:image`, `twitter:image`)
+    /// in a tab with optional keyword filter, allocating zero pixel buffers.
+    pub fn list_images(&self, tab_id: &str, query: Option<&str>) -> Result<Vec<PageImage>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let seq = self.tick_seq();
+        let mut t = tab_arc.lock();
+        t.last_touched_seq = seq;
+        let url = t.url.clone();
+        t.thaw_to_warm()?;
+        let imgs = match &t.payload {
+            TabPayload::Hot { doc, layout, .. } => {
+                extract_page_images(doc, Some(layout), &url, query)
+            }
+            TabPayload::Warm { doc, .. } => extract_page_images(doc, None, &url, query),
+            TabPayload::Frozen { .. } => unreachable!(),
+        };
+        Ok(imgs)
+    }
+
+    /// Fetches an image on demand (by URL or tab image index), inspects binary headers
+    /// without pixel decoding, and returns metadata + optional base64 for multimodal vision models.
+    pub async fn view_image(
+        &self,
+        tab_id: Option<&str>,
+        url_or_index: &str,
+        include_base64: bool,
+    ) -> Result<ViewedImage> {
+        let target_url = if let Some(tid) = tab_id {
+            if let Ok(idx) = url_or_index.parse::<usize>() {
+                let imgs = self.list_images(tid, None)?;
+                imgs.get(idx)
+                    .map(|i| i.src.clone())
+                    .ok_or_else(|| NeroError::InvalidUrl(format!("image index {idx} out of range")))?
+            } else {
+                url_or_index.to_string()
+            }
+        } else {
+            url_or_index.to_string()
+        };
+
+        let ctx_id = if let Some(tid) = tab_id {
+            self.get_tab(tid)?.lock().context_id.clone()
+        } else {
+            "default".into()
+        };
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = ctx.profile.read().clone();
+        fetch_image_for_view(
+            &self.http,
+            &self.image_cache,
+            &target_url,
+            include_base64,
+            &profile,
+            &ctx.cookies,
+        )
+        .await
+    }
+
+    /// Searches images across public providers (`wikimedia`, `openverse`) OR across all
+    /// open tabs in the fleet (`fleet`).
+    pub async fn search_images(
+        &self,
+        query: &str,
+        limit: usize,
+        provider: &str,
+    ) -> Result<Vec<ImageSearchResult>> {
+        if provider.eq_ignore_ascii_case("fleet") {
+            let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+            let mut results = Vec::new();
+            for tab in tabs {
+                if results.len() >= limit {
+                    break;
+                }
+                let mut t = tab.lock();
+                let was_frozen = matches!(t.payload, TabPayload::Frozen { .. });
+                if t.thaw_to_warm().is_err() {
+                    continue;
+                }
+                let url = t.url.clone();
+                let imgs = match &t.payload {
+                    TabPayload::Hot { doc, layout, .. } => {
+                        extract_page_images(doc, Some(layout), &url, Some(query))
+                    }
+                    TabPayload::Warm { doc, .. } => extract_page_images(doc, None, &url, Some(query)),
+                    TabPayload::Frozen { .. } => Vec::new(),
+                };
+                for img in imgs {
+                    results.push(ImageSearchResult {
+                        title: if img.alt.is_empty() {
+                            img.caption.unwrap_or_else(|| img.source_kind.clone())
+                        } else {
+                            img.alt
+                        },
+                        image_url: img.src,
+                        thumb_url: None,
+                        width: img.declared_width,
+                        height: img.declared_height,
+                        mime_type: None,
+                        source_page: Some(url.clone()),
+                        provider: "fleet".into(),
+                    });
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+                if was_frozen {
+                    t.freeze();
+                }
+            }
+            return Ok(results);
+        }
+
+        let ctx = self.get_context("default")?;
+        let profile = ctx.profile.read().clone();
+        search_web_images(&self.http, query, limit, provider, &profile, &ctx.cookies).await
+    }
+
+    pub fn image_cache_stats(&self) -> (usize, usize, usize) {
+        self.image_cache.stats()
     }
 
     pub fn eval_js(&self, tab_id: &str, expression: &str) -> Result<EvalResult> {

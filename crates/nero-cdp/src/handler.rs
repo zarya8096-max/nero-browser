@@ -684,6 +684,64 @@ async fn execute_method(
             let tid = require_tab()?;
             Ok(serde_json::to_value(fleet.extract(tid)?).unwrap())
         }
+        "Nero.readArticle" => {
+            let tid = require_tab()?;
+            Ok(serde_json::to_value(fleet.read_article(tid)?).unwrap())
+        }
+        "Nero.batchReadArticles" => {
+            let urls: Vec<String> = params
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let conc = params.get("concurrency").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let items = fleet.batch_read_articles(urls, conc).await;
+            Ok(json!({ "count": items.len(), "articles": items }))
+        }
+        "Nero.listImages" => {
+            let tid = require_tab()?;
+            let q = params.get("query").and_then(|v| v.as_str());
+            let imgs = fleet.list_images(tid, q)?;
+            Ok(json!({ "count": imgs.len(), "images": imgs }))
+        }
+        "Nero.viewImage" => {
+            let target = params
+                .get("url")
+                .or_else(|| params.get("index"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .ok_or_else(|| NeroError::Cdp {
+                    code: -32602,
+                    message: "missing url or index".into(),
+                })?;
+            let include_b64 = params
+                .get("includeBase64")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let viewed = fleet.view_image(tab_id, &target, include_b64).await?;
+            Ok(serde_json::to_value(viewed).unwrap())
+        }
+        "Nero.searchImages" => {
+            let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let provider = params
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("wikimedia");
+            let results = fleet.search_images(query, limit, provider).await?;
+            Ok(json!({ "count": results.len(), "results": results }))
+        }
+        "Nero.checkGate" => {
+            let tid = require_tab()?;
+            Ok(serde_json::to_value(fleet.check_gate(tid)?).unwrap())
+        }
         "Nero.escalateTab" => {
             let tid = require_tab()?;
             Ok(serde_json::to_value(fleet.escalate_tab(tid).await?).unwrap())
