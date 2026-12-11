@@ -3,11 +3,11 @@ use crate::inflate::{decompress_deflate, decompress_gzip, decompress_zlib};
 use base64::Engine;
 use bytes::Bytes;
 use nero_core::{BrowserProfile, NeroError, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,38 +85,76 @@ impl FetchResponse {
     }
 }
 
-/// Content-addressable shared resource cache across all tabs in the fleet.
-#[derive(Default)]
+/// Strictly byte-bounded LRU shared resource cache across all tabs in the fleet.
+/// Prevents unbounded RAM growth even across thousands of heavy 1+ MB web pages.
 pub struct SharedResourceCache {
-    entries: RwLock<HashMap<String, Arc<FetchResponse>>>,
+    inner: Mutex<ResourceCacheInner>,
     max_entries: usize,
+    max_total_bytes: usize,
+}
+
+#[derive(Default)]
+struct ResourceCacheInner {
+    map: HashMap<String, Arc<FetchResponse>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl Default for SharedResourceCache {
+    fn default() -> Self {
+        Self::new(1024)
+    }
 }
 
 impl SharedResourceCache {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_limits(max_entries, 16 * 1024 * 1024)
+    }
+
+    pub fn with_limits(max_entries: usize, max_total_bytes: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
-            max_entries,
+            inner: Mutex::new(ResourceCacheInner::default()),
+            max_entries: max_entries.max(16),
+            max_total_bytes: max_total_bytes.max(1024 * 1024),
         }
     }
 
     pub fn get(&self, url: &str) -> Option<Arc<FetchResponse>> {
-        self.entries.read().get(url).cloned()
+        self.inner.lock().map.get(url).cloned()
     }
 
     pub fn put(&self, url: String, resp: FetchResponse) {
-        if resp.body.len() > 2 * 1024 * 1024 {
+        let sz = resp.body.len();
+        if sz > 2 * 1024 * 1024 || sz > self.max_total_bytes / 2 {
             return;
         }
-        let mut guard = self.entries.write();
-        if guard.len() >= self.max_entries {
-            guard.clear();
+        let mut g = self.inner.lock();
+        if let Some(prev) = g.map.remove(&url) {
+            g.total_bytes = g.total_bytes.saturating_sub(prev.body.len());
         }
-        guard.insert(url, Arc::new(resp));
+        while (g.total_bytes + sz > self.max_total_bytes || g.map.len() >= self.max_entries)
+            && !g.order.is_empty()
+        {
+            if let Some(oldest) = g.order.pop_front() {
+                if let Some(evicted) = g.map.remove(&oldest) {
+                    g.total_bytes = g.total_bytes.saturating_sub(evicted.body.len());
+                }
+            }
+        }
+        g.total_bytes += sz;
+        g.order.push_back(url.clone());
+        g.map.insert(url, Arc::new(resp));
+    }
+
+    pub fn clear(&self) {
+        let mut g = self.inner.lock();
+        g.map.clear();
+        g.order.clear();
+        g.total_bytes = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.entries.read().len()
+        self.inner.lock().map.len()
     }
 
     pub fn is_empty(&self) -> bool {

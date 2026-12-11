@@ -17,7 +17,7 @@ Standard headless Chromium is built to composite 60fps pixels onto a monitor —
 
 AI agents and bots don't need 4K video compositors — they need **Chromium's intelligence & protocol compatibility** at massive concurrency:
 
-- **10,000 parsed HTML5 tabs in ~95–117 MB total OS RSS** (~9–12 KB per tab!)
+- **10,000 parsed HTML5 tabs in `58.28 MB` total OS RSS** (**`5.25 KB/tab`**, `3.73 KB/tab` accounted DOM!) — and **200 real 1+ MB Wikipedia pages (~210 MB raw HTML, ~3.9M DOM nodes) in `151.79 MB` OS RSS**!
 - **Hard RAM Budget Controller (`--max-memory-mb 900`)** monitoring real OS RSS (`/proc/self/statm`) with automatic **3-Tier LRU Lifecycle (`Hot -> Warm -> LZ4 Frozen`)**
 - **Flat Arena DOM + Global String Interner**: entire HTML5 tree lives in 3 contiguous buffers (`nodes`, `attrs`, `text_slab`) with globally interned 4-byte `Sym` tag/attribute symbols
 - **CSS3/4 Selector Engine + Blink UA Cascade + Headless Box Layout**: real `getBoundingClientRect()`, visibility/occlusion filtering, hit-testing, SHA-256 deduplicated stylesheets, plus zero-GPU PNG/SVG wireframe screenshots
@@ -41,7 +41,11 @@ Measured with `nero-browser bench` (5.93 KB realistic HTML5 page per tab with CS
 |---:|---:|---:|---:|---|---:|---:|
 | **1,000** | **28.14 MB** | 20.84 KB | 14.65 MB | 30 / 125 / 845 | 9.01 MB | **3.1% — PASS** |
 | **5,000** | **67.79 MB** | 12.36 KB | 50.43 MB | 32 / 129 / 4,839 | 44.84 MB | **7.5% — PASS** |
-| **10,000** | **94.71 MB** | 9.04 KB | 94.75 MB | 32 / 129 / 9,839 | 89.58 MB | **10.5% — PASS** |
+| **10,000** | **58.28 MB** | **5.25 KB** | **36.47 MB** | 32 / 129 / 9,839 | 90.54 MB | **6.5% — PASS** |
+
+Real-world heavy pages audit (**1.05 MB live English & Persian Wikipedia articles**, ~19,461 DOM nodes per page):
+- **51 heavy 1+ MB Wikipedia tabs (frozen):** **`34.96 MB` live OS RSS** (`293 KB/tab`, vs ~15 GB in Chromium)
+- **200 heavy 1+ MB Wikipedia tabs (~210 MB raw HTML, ~3.9M DOM nodes) under 300 MB budget:** **`151.79 MB` live OS RSS** (`50.6%` of 300 MB cap)
 
 See full methodology and timings in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

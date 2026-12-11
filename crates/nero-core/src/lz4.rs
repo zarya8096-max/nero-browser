@@ -1,6 +1,6 @@
 use crate::{NeroError, Result};
 
-const HASH_LOG: usize = 12;
+const HASH_LOG: usize = 14;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
@@ -33,7 +33,7 @@ pub fn compress(src: &[u8]) -> Vec<u8> {
         return out;
     }
 
-    let mut table = [0u32; HASH_SIZE];
+    let mut table = vec![0u32; HASH_SIZE];
     let mut ip: usize = 0;
     let mut anchor: usize = 0;
     let mflimit = len - MF_LIMIT;

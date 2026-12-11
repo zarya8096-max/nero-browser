@@ -242,7 +242,8 @@ impl BrowserFleet {
         for (idx, spec) in specs.into_iter().enumerate() {
             let url = spec.url.as_deref().unwrap_or("about:blank");
             if let Some(html) = spec.html {
-                let freeze = spec.freeze_immediately || idx >= auto_freeze_threshold;
+                let is_heavy = html.len() > 128 * 1024;
+                let freeze = spec.freeze_immediately || idx >= auto_freeze_threshold || (is_heavy && idx >= 4);
                 let info =
                     self.create_tab_with_html(url, &html, spec.context_id.as_deref(), freeze)?;
                 results.push(info);
@@ -1010,16 +1011,25 @@ impl BrowserFleet {
             return;
         }
 
-        let mut hot: Vec<(u64, Arc<Mutex<Tab>>)> = Vec::new();
-        let mut warm: Vec<(u64, Arc<Mutex<Tab>>)> = Vec::new();
+        let mut hot: Vec<(u64, usize, Arc<Mutex<Tab>>)> = Vec::new();
+        let mut warm: Vec<(u64, usize, Arc<Mutex<Tab>>)> = Vec::new();
         let mut accounted = 0usize;
+        let mut hot_bytes = 0usize;
+        let mut warm_bytes = 0usize;
 
         for t in tabs {
             let guard = t.lock();
-            accounted += guard.memory_bytes();
+            let mb = guard.memory_bytes();
+            accounted += mb;
             match guard.tier() {
-                TabTier::Hot => hot.push((guard.last_touched_seq, Arc::clone(&t))),
-                TabTier::Warm => warm.push((guard.last_touched_seq, Arc::clone(&t))),
+                TabTier::Hot => {
+                    hot_bytes += mb;
+                    hot.push((guard.last_touched_seq, mb, Arc::clone(&t)));
+                }
+                TabTier::Warm => {
+                    warm_bytes += mb;
+                    warm.push((guard.last_touched_seq, mb, Arc::clone(&t)));
+                }
                 _ => {}
             }
         }
@@ -1027,36 +1037,60 @@ impl BrowserFleet {
         let sys_rss = SystemMemory::sample().rss_bytes;
         let pressure = budget.classify(sys_rss.max(accounted));
 
-        let hot_limit = match pressure {
-            MemoryPressure::Normal => budget.max_hot_tabs,
-            MemoryPressure::Soft => budget.max_hot_tabs / 2,
-            MemoryPressure::Hard => 8,
-            MemoryPressure::Critical => 2,
+        let (hot_limit, hot_byte_cap) = match pressure {
+            MemoryPressure::Normal => (budget.max_hot_tabs, budget.max_bytes / 6),
+            MemoryPressure::Soft => (budget.max_hot_tabs / 2, budget.max_bytes / 8),
+            MemoryPressure::Hard => (8, budget.max_bytes / 12),
+            MemoryPressure::Critical => (2, budget.max_bytes / 20),
         };
-        let warm_limit = match pressure {
-            MemoryPressure::Normal => budget.max_warm_tabs,
-            MemoryPressure::Soft => budget.max_warm_tabs / 2,
-            MemoryPressure::Hard => 32,
-            MemoryPressure::Critical => 4,
+        let (warm_limit, warm_byte_cap) = match pressure {
+            MemoryPressure::Normal => (budget.max_warm_tabs, budget.max_bytes / 4),
+            MemoryPressure::Soft => (budget.max_warm_tabs / 2, budget.max_bytes / 6),
+            MemoryPressure::Hard => (32, budget.max_bytes / 10),
+            MemoryPressure::Critical => (4, budget.max_bytes / 16),
         };
 
-        // Demote oldest Hot tabs to Warm
-        if hot.len() > hot_limit {
-            hot.sort_by_key(|(seq, _)| *seq);
-            let excess = hot.len() - hot_limit;
-            for (seq, t) in hot.into_iter().take(excess) {
-                if t.lock().demote_to_warm() {
-                    warm.push((seq, t));
+        // Demote oldest Hot tabs to Warm when exceeding count OR byte caps
+        if hot.len() > hot_limit || (hot.len() > 1 && hot_bytes > hot_byte_cap) {
+            hot.sort_by_key(|(seq, _, _)| *seq);
+            let mut remaining = hot.len();
+            for (seq, prev_bytes, t) in hot {
+                if remaining <= hot_limit && (remaining <= 1 || hot_bytes <= hot_byte_cap) {
+                    break;
+                }
+                let mut g = t.lock();
+                if g.demote_to_warm() {
+                    let new_bytes = g.memory_bytes();
+                    drop(g);
+                    hot_bytes = hot_bytes.saturating_sub(prev_bytes);
+                    warm_bytes += new_bytes;
+                    remaining -= 1;
+                    warm.push((seq, new_bytes, t));
                 }
             }
         }
 
-        // Freeze oldest Warm tabs into ~4–12 KB LZ4 blocks
-        if warm.len() > warm_limit {
-            warm.sort_by_key(|(seq, _)| *seq);
-            let excess = warm.len() - warm_limit;
-            for (_, t) in warm.into_iter().take(excess) {
-                t.lock().freeze();
+        // Freeze oldest Warm tabs into compact LZ4 blocks when exceeding count OR byte caps
+        if warm.len() > warm_limit || (warm.len() > 1 && warm_bytes > warm_byte_cap) {
+            warm.sort_by_key(|(seq, _, _)| *seq);
+            let mut remaining = warm.len();
+            for (_, prev_bytes, t) in warm {
+                if remaining <= warm_limit && (remaining <= 1 || warm_bytes <= warm_byte_cap) {
+                    break;
+                }
+                if t.lock().freeze() {
+                    warm_bytes = warm_bytes.saturating_sub(prev_bytes);
+                    remaining -= 1;
+                }
+            }
+        }
+
+        // Reclaim auxiliary caches automatically under Hard/Critical pressure
+        if matches!(pressure, MemoryPressure::Hard | MemoryPressure::Critical) {
+            self.http.cache.clear();
+            SharedStylesheetCache::global().clear();
+            if pressure == MemoryPressure::Critical {
+                self.image_cache.clear();
             }
         }
     }

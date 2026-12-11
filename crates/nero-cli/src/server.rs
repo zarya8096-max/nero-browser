@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -60,7 +60,9 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/v1/stress", post(stress_spawn))
         .with_state(state);
 
-    api.merge(cdp).layer(CorsLayer::permissive())
+    api.merge(cdp)
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(CorsLayer::permissive())
 }
 
 fn api_err(e: NeroError) -> (StatusCode, Json<Value>) {
@@ -138,9 +140,10 @@ fn default_keep() -> usize {
 
 async fn freeze_idle(
     State(st): State<AppState>,
-    Json(req): Json<FreezeIdleReq>,
+    req: Option<Json<FreezeIdleReq>>,
 ) -> Json<Value> {
-    let frozen = st.fleet.freeze_idle(req.keep_active);
+    let keep = req.map(|Json(r)| r.keep_active).unwrap_or(0);
+    let frozen = st.fleet.freeze_idle(keep);
     Json(json!({ "frozen": frozen, "memory": st.fleet.memory_report() }))
 }
 

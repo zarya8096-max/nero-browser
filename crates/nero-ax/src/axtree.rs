@@ -133,11 +133,35 @@ pub struct AXTree {
 
 impl AXTree {
     pub fn build(doc: &Document, styles: &StyleTree, layout: &LayoutTree, page_url: &str) -> Self {
+        // Single O(N) pre-pass for O(1) `#id` and `<label for="...">` lookups (eliminates O(N^2) scans!)
+        let mut id_index: HashMap<&str, NodeId> = HashMap::new();
+        let mut label_for_index: HashMap<&str, NodeId> = HashMap::new();
+        for nid in doc.descendants(doc.root()) {
+            let n = doc.node(nid);
+            if n.kind != NodeKind::Element {
+                continue;
+            }
+            if let Some(eid) = doc.id_attr(nid) {
+                if !eid.is_empty() {
+                    id_index.entry(eid).or_insert(nid);
+                }
+            }
+            if n.tag == sym::LABEL {
+                if let Some(target) = doc.get_attr(nid, sym::FOR) {
+                    if !target.is_empty() {
+                        label_for_index.entry(target).or_insert(nid);
+                    }
+                }
+            }
+        }
+
         let mut builder = AXBuilder {
             doc,
             styles,
             layout,
             page_url,
+            id_index,
+            label_for_index,
             nodes: Vec::with_capacity(doc.node_count() / 2),
             refs: Vec::new(),
             ref_to_node: HashMap::new(),
@@ -146,6 +170,10 @@ impl AXTree {
             next_ref_id: 1,
         };
         builder.build_root();
+        builder.nodes.shrink_to_fit();
+        builder.refs.shrink_to_fit();
+        builder.ref_to_node.shrink_to_fit();
+        builder.node_to_ref.shrink_to_fit();
         AXTree {
             nodes: builder.nodes,
             refs: builder.refs,
@@ -309,6 +337,8 @@ struct AXBuilder<'a> {
     styles: &'a StyleTree,
     layout: &'a LayoutTree,
     page_url: &'a str,
+    id_index: HashMap<&'a str, NodeId>,
+    label_for_index: HashMap<&'a str, NodeId>,
     nodes: Vec<AXNode>,
     refs: Vec<AgentRef>,
     ref_to_node: HashMap<String, NodeId>,
@@ -573,7 +603,7 @@ impl<'a> AXBuilder<'a> {
         if let Some(desc_by) = self.doc.get_attr(id, sym::ARIA_DESCRIBEDBY) {
             let mut parts = Vec::new();
             for target in desc_by.split_ascii_whitespace() {
-                if let Some(nid) = self.doc.get_element_by_id(target) {
+                if let Some(&nid) = self.id_index.get(target) {
                     let t = self.doc.inner_text(nid);
                     if !t.is_empty() {
                         parts.push(t);
@@ -666,12 +696,12 @@ impl<'a> AXBuilder<'a> {
         self.doc.get_attr_str(id, "onclick").is_some()
     }
 
-    /// AccName 1.2 accessible name computation.
+    /// AccName 1.2 accessible name computation (O(1) `#id` and `<label for>` resolution).
     fn compute_acc_name(&self, id: NodeId, role: &str) -> String {
         if let Some(labelled_by) = self.doc.get_attr(id, sym::ARIA_LABELLEDBY) {
             let mut parts = Vec::new();
             for target in labelled_by.split_ascii_whitespace() {
-                if let Some(nid) = self.doc.get_element_by_id(target) {
+                if let Some(&nid) = self.id_index.get(target) {
                     let t = self.doc.inner_text(nid);
                     if !t.is_empty() {
                         parts.push(t);
@@ -688,15 +718,11 @@ impl<'a> AXBuilder<'a> {
                 return t.to_string();
             }
         }
-        // Associated `<label for="id">`
-        if let Some(elem_id) = self.doc.id_attr(id) {
-            for cand in self.doc.descendants(self.doc.root()) {
-                let cn = self.doc.node(cand);
-                if cn.kind == NodeKind::Element
-                    && cn.tag == sym::LABEL
-                    && self.doc.get_attr(cand, sym::FOR) == Some(elem_id)
-                {
-                    let t = self.doc.inner_text(cand);
+        // Associated `<label for="id">` via O(1) index
+        if !self.label_for_index.is_empty() {
+            if let Some(elem_id) = self.doc.id_attr(id) {
+                if let Some(&label_nid) = self.label_for_index.get(elem_id) {
+                    let t = self.doc.inner_text(label_nid);
                     if !t.is_empty() {
                         return t;
                     }

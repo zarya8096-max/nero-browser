@@ -1,10 +1,11 @@
-use crate::css::{parse_inline_style, Declaration, Stylesheet};
-use crate::selector::{matches_complex, Specificity};
-use nero_core::{sym, Viewport};
+use crate::css::{parse_inline_style, Declaration, StyleRule, Stylesheet};
+use crate::selector::{matches_complex, ComplexSelector, SimpleSelector, Specificity};
+use nero_core::{sym, Sym, Viewport};
 use nero_dom::{Document, NodeFlags, NodeId, NodeKind};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -108,13 +109,13 @@ pub struct ComputedStyle {
     pub right: Option<f32>,
     pub bottom: Option<f32>,
     pub pointer_events_none: bool,
-    pub cursor: String,
+    pub cursor: Cow<'static, str>,
     pub overflow_hidden: bool,
     /// True when clipped to zero area (e.g. Tailwind `.sr-only`): visually hidden, yet kept in AXTree.
     pub visually_hidden: bool,
-    /// Inherited CSS custom properties (`--foo`), heap-allocated only when declared.
+    /// Inherited CSS custom properties (`--foo`), shared via Copy-on-Write `Arc` across descendants.
     #[serde(skip)]
-    pub custom_props: Option<Box<HashMap<String, String>>>,
+    pub custom_props: Option<Arc<HashMap<String, String>>>,
 }
 
 impl Default for ComputedStyle {
@@ -148,7 +149,7 @@ impl Default for ComputedStyle {
             right: None,
             bottom: None,
             pointer_events_none: false,
-            cursor: "auto".into(),
+            cursor: Cow::Borrowed("auto"),
             overflow_hidden: false,
             visually_hidden: false,
             custom_props: None,
@@ -174,7 +175,7 @@ impl ComputedStyle {
             ("color".into(), self.color.to_css_string()),
             ("background-color".into(), self.background_color.to_css_string()),
             ("z-index".into(), format!("{}", self.z_index)),
-            ("cursor".into(), self.cursor.clone()),
+            ("cursor".into(), self.cursor.to_string()),
         ]
     }
 }
@@ -214,6 +215,10 @@ impl SharedStylesheetCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    pub fn clear(&self) {
+        self.map.write().clear();
+    }
 }
 
 pub struct StyleTree {
@@ -227,6 +232,115 @@ impl StyleTree {
 
     pub fn memory_bytes(&self) -> usize {
         self.styles.capacity() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<ComputedStyle>() + 16)
+    }
+}
+
+struct IndexedSelector<'a> {
+    rule_order: usize,
+    selector: &'a ComplexSelector,
+    declarations: &'a [Declaration],
+}
+
+/// Blink/Stylo-style rightmost-selector hash index turning `O(nodes * rules)` cascade into `O(nodes)`.
+struct RuleIndex<'a> {
+    by_id: HashMap<&'a str, Vec<IndexedSelector<'a>>>,
+    by_class: HashMap<&'a str, Vec<IndexedSelector<'a>>>,
+    by_tag: HashMap<Sym, Vec<IndexedSelector<'a>>>,
+    universal: Vec<IndexedSelector<'a>>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn build(sheets: &'a [Arc<Stylesheet>], viewport: Viewport) -> Self {
+        let mut idx = Self {
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            universal: Vec::new(),
+        };
+        let mut rule_order = 0usize;
+        for sheet in sheets {
+            for rule in &sheet.rules {
+                if let Some(mc) = &rule.media {
+                    if !mc.matches(viewport) {
+                        continue;
+                    }
+                }
+                for sel in &rule.selectors.selectors {
+                    idx.insert(rule_order, sel, rule);
+                }
+                rule_order += 1;
+            }
+        }
+        idx
+    }
+
+    fn insert(&mut self, rule_order: usize, sel: &'a ComplexSelector, rule: &'a StyleRule) {
+        let entry = IndexedSelector {
+            rule_order,
+            selector: sel,
+            declarations: &rule.declarations,
+        };
+        let Some((rightmost, _)) = sel.parts.first() else {
+            self.universal.push(entry);
+            return;
+        };
+        // Prefer most selective rightmost key: #id > .class > tag > universal
+        for s in &rightmost.simple {
+            if let SimpleSelector::Id(id_val) = s {
+                self.by_id.entry(id_val.as_str()).or_default().push(entry);
+                return;
+            }
+        }
+        for s in &rightmost.simple {
+            if let SimpleSelector::Class(cls_val) = s {
+                self.by_class.entry(cls_val.as_str()).or_default().push(entry);
+                return;
+            }
+        }
+        if let Some(tag) = rightmost.tag {
+            self.by_tag.entry(tag).or_default().push(entry);
+            return;
+        }
+        self.universal.push(entry);
+    }
+
+    #[inline]
+    fn collect_matches(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        matched: &mut Vec<(Specificity, usize, usize, &'a Declaration)>,
+    ) {
+        let mut check_bucket = |bucket: &[IndexedSelector<'a>]| {
+            for cand in bucket {
+                if matches_complex(doc, id, cand.selector) {
+                    let spec = cand.selector.specificity;
+                    for (decl_idx, decl) in cand.declarations.iter().enumerate() {
+                        matched.push((spec, cand.rule_order, decl_idx, decl));
+                    }
+                }
+            }
+        };
+
+        if let Some(elem_id) = doc.id_attr(id) {
+            if let Some(b) = self.by_id.get(elem_id) {
+                check_bucket(b);
+            }
+        }
+        if let Some(class_attr) = doc.class_attr(id) {
+            for cls in class_attr.split_ascii_whitespace() {
+                if let Some(b) = self.by_class.get(cls) {
+                    check_bucket(b);
+                }
+            }
+        }
+        let tag = doc.node(id).tag;
+        if let Some(b) = self.by_tag.get(&tag) {
+            check_bucket(b);
+        }
+        if !self.universal.is_empty() {
+            check_bucket(&self.universal);
+        }
     }
 }
 
@@ -252,17 +366,31 @@ impl StyleEngine {
             }
         }
 
-        let mut styles = HashMap::with_capacity(doc.node_count() / 2);
-        Self::compute_recursive(doc, doc.root(), None, &sheets, viewport, &mut styles, 0);
+        let rule_index = RuleIndex::build(&sheets, viewport);
+        let mut styles = HashMap::with_capacity(doc.node_count() / 3);
+        let mut matched_buf = Vec::with_capacity(32);
+        Self::compute_recursive(
+            doc,
+            doc.root(),
+            None,
+            &rule_index,
+            viewport,
+            &mut matched_buf,
+            &mut styles,
+            0,
+        );
+        styles.shrink_to_fit();
         StyleTree { styles }
     }
 
-    fn compute_recursive(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_recursive<'a>(
         doc: &Document,
         id: NodeId,
         parent_style: Option<&ComputedStyle>,
-        sheets: &[Arc<Stylesheet>],
+        rule_index: &RuleIndex<'a>,
         viewport: Viewport,
+        matched: &mut Vec<(Specificity, usize, usize, &'a Declaration)>,
         out: &mut HashMap<NodeId, ComputedStyle>,
         depth: usize,
     ) {
@@ -270,97 +398,87 @@ impl StyleEngine {
             return;
         }
         let node = doc.node(id);
-        let current_style = if node.kind == NodeKind::Element {
-            let mut st = default_ua_style(doc, id, parent_style);
-
-            // Collect matched author rules with specificity ordering
-            let mut matched: Vec<(Specificity, usize, &Declaration)> = Vec::new();
-            let mut order = 0usize;
-            for sheet in sheets {
-                for rule in &sheet.rules {
-                    if let Some(mc) = &rule.media {
-                        if !mc.matches(viewport) {
-                            continue;
-                        }
-                    }
-                    let mut best_spec: Option<Specificity> = None;
-                    for sel in &rule.selectors.selectors {
-                        if matches_complex(doc, id, sel) {
-                            best_spec = Some(match best_spec {
-                                Some(prev) if prev >= sel.specificity => prev,
-                                _ => sel.specificity,
-                            });
-                        }
-                    }
-                    if let Some(spec) = best_spec {
-                        for decl in &rule.declarations {
-                            matched.push((spec, order, decl));
-                            order += 1;
-                        }
-                    }
+        match node.kind {
+            NodeKind::Text | NodeKind::Comment | NodeKind::Doctype => return,
+            NodeKind::Document => {
+                for child in doc.children(id) {
+                    Self::compute_recursive(
+                        doc,
+                        child,
+                        parent_style,
+                        rule_index,
+                        viewport,
+                        matched,
+                        out,
+                        depth + 1,
+                    );
                 }
+                return;
             }
-            matched.sort_by_key(|(spec, ord, decl)| (decl.important, *spec, *ord));
+            NodeKind::Element => {}
+        }
 
-            // Pass 1: apply CSS custom properties (--*) first so `var(...)` resolves accurately
-            for (_, _, decl) in &matched {
+        let mut st = default_ua_style(doc, id, parent_style);
+
+        // Collect matched author rules via O(1) rightmost selector index
+        matched.clear();
+        rule_index.collect_matches(doc, id, matched);
+        if matched.len() > 1 {
+            matched.sort_by_key(|(spec, rule_ord, decl_ord, decl)| {
+                (decl.important, *spec, *rule_ord, *decl_ord)
+            });
+        }
+
+        // Pass 1: apply CSS custom properties (--*) first so `var(...)` resolves accurately
+        for (_, _, _, decl) in matched.iter() {
+            if decl.property.starts_with("--") {
+                apply_declaration(&mut st, decl, viewport);
+            }
+        }
+        for (_, _, _, decl) in matched.iter() {
+            if !decl.property.starts_with("--") {
+                apply_declaration(&mut st, decl, viewport);
+            }
+        }
+
+        // Inline `style="..."` attribute overrides normal author rules
+        if let Some(inline) = doc.get_attr(id, sym::STYLE) {
+            let mut decls = parse_inline_style(inline);
+            decls.sort_by_key(|d| d.important);
+            for decl in &decls {
                 if decl.property.starts_with("--") {
                     apply_declaration(&mut st, decl, viewport);
                 }
             }
-            for (_, _, decl) in &matched {
+            for decl in &decls {
                 if !decl.property.starts_with("--") {
                     apply_declaration(&mut st, decl, viewport);
                 }
             }
+        }
 
-            // Inline `style="..."` attribute overrides normal author rules
-            if let Some(inline) = doc.get_attr(id, sym::STYLE) {
-                let mut decls = parse_inline_style(inline);
-                decls.sort_by_key(|d| d.important);
-                for decl in &decls {
-                    if decl.property.starts_with("--") {
-                        apply_declaration(&mut st, decl, viewport);
-                    }
-                }
-                for decl in &decls {
-                    if !decl.property.starts_with("--") {
-                        apply_declaration(&mut st, decl, viewport);
-                    }
-                }
-            }
-
-            // HTML `[hidden]` attribute behaves like `display: none` unless overridden
-            if node.flags.contains(NodeFlags::HIDDEN) && doc.get_attr(id, sym::STYLE).is_none() {
-                st.display = Display::None;
-            }
-
-            out.insert(id, st.clone());
-            Some(st)
-        } else {
-            parent_style.cloned()
-        };
+        // HTML `[hidden]` attribute behaves like `display: none` unless overridden
+        if node.flags.contains(NodeFlags::HIDDEN) && doc.get_attr(id, sym::STYLE).is_none() {
+            st.display = Display::None;
+        }
 
         // Short-circuit subtrees with `display: none` to skip wasted work
-        if current_style
-            .as_ref()
-            .map(|s| s.display == Display::None)
-            .unwrap_or(false)
-        {
-            return;
+        if st.display != Display::None {
+            for child in doc.children(id) {
+                Self::compute_recursive(
+                    doc,
+                    child,
+                    Some(&st),
+                    rule_index,
+                    viewport,
+                    matched,
+                    out,
+                    depth + 1,
+                );
+            }
         }
 
-        for child in doc.children(id) {
-            Self::compute_recursive(
-                doc,
-                child,
-                current_style.as_ref(),
-                sheets,
-                viewport,
-                out,
-                depth + 1,
-            );
-        }
+        out.insert(id, st);
     }
 }
 
@@ -458,13 +576,13 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
         }
         sym::A => {
             st.color = Color::LINK_BLUE;
-            st.cursor = "pointer".into();
+            st.cursor = Cow::Borrowed("pointer");
         }
         sym::BUTTON => {
             st.padding = Edges { top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 };
             st.border_width = Edges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 };
             st.background_color = Color { r: 240, g: 240, b: 245, a: 255 };
-            st.cursor = "pointer".into();
+            st.cursor = Cow::Borrowed("pointer");
         }
         sym::INPUT | sym::TEXTAREA | sym::SELECT => {
             st.padding = Edges { top: 6.0, right: 8.0, bottom: 6.0, left: 8.0 };
@@ -482,10 +600,10 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
 
 fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
     if decl.property.starts_with("--") {
-        let map = st
+        let arc_map = st
             .custom_props
-            .get_or_insert_with(|| Box::new(HashMap::with_capacity(4)));
-        map.insert(decl.property.clone(), decl.value.trim().to_string());
+            .get_or_insert_with(|| Arc::new(HashMap::with_capacity(4)));
+        Arc::make_mut(arc_map).insert(decl.property.clone(), decl.value.trim().to_string());
         return;
     }
 
@@ -617,7 +735,15 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
             st.pointer_events_none = v == "none";
         }
         "cursor" => {
-            st.cursor = v;
+            st.cursor = match v.as_str() {
+                "auto" => Cow::Borrowed("auto"),
+                "pointer" => Cow::Borrowed("pointer"),
+                "default" => Cow::Borrowed("default"),
+                "text" => Cow::Borrowed("text"),
+                "not-allowed" => Cow::Borrowed("not-allowed"),
+                "none" => Cow::Borrowed("none"),
+                _ => Cow::Owned(v),
+            };
         }
         "overflow" => {
             st.overflow_hidden = v == "hidden" || v == "clip";

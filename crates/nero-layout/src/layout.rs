@@ -93,6 +93,8 @@ impl LayoutTree {
             tree.document_height = height.max(viewport.height as f32);
         }
 
+        tree.boxes.shrink_to_fit();
+        tree.paint_order.shrink_to_fit();
         tree
     }
 
@@ -133,8 +135,8 @@ impl LayoutTree {
         } else if let Some(iw) = intrinsic_w {
             iw
         } else if matches!(st.display, Display::Inline | Display::InlineBlock) {
-            let text = doc.inner_text(id);
-            ((text.chars().count() as f32 * st.font_size * 0.56) + pad_x)
+            let chars = estimate_text_chars(doc, id, 160);
+            ((chars as f32 * st.font_size * 0.56) + pad_x)
                 .clamp(24.0, avail_w.max(24.0))
         } else {
             (avail_w - st.margin.left - st.margin.right).max(0.0)
@@ -281,7 +283,7 @@ impl LayoutTree {
                             intrinsic_size(doc, child, cst)
                                 .0
                                 .unwrap_or_else(|| {
-                                    (doc.inner_text(child).chars().count() as f32 * cst.font_size * 0.56 + 16.0)
+                                    (estimate_text_chars(doc, child, 160) as f32 * cst.font_size * 0.56 + 16.0)
                                         .min(inner_w)
                                 })
                         });
@@ -421,8 +423,8 @@ fn intrinsic_size(doc: &Document, id: NodeId, st: &ComputedStyle) -> (Option<f32
         sym::TEXTAREA => (Some(280.0), Some(84.0)),
         sym::SELECT => (Some(180.0), Some(34.0)),
         sym::BUTTON => {
-            let text = doc.inner_text(id);
-            (Some((text.chars().count() as f32 * st.font_size * 0.56 + 24.0).max(64.0)), Some(34.0))
+            let chars = estimate_text_chars(doc, id, 80);
+            (Some((chars as f32 * st.font_size * 0.56 + 24.0).max(64.0)), Some(34.0))
         }
         sym::IMG => {
             let w = doc.get_attr(id, sym::WIDTH).and_then(|s| s.parse::<f32>().ok()).unwrap_or(120.0);
@@ -433,4 +435,34 @@ fn intrinsic_size(doc: &Document, id: NodeId, st: &ComputedStyle) -> (Option<f32
         sym::BR => (Some(0.0), Some(st.line_height)),
         _ => (None, None),
     }
+}
+
+/// Zero-allocation bounded character counter for inline width estimation (prevents O(N^2) String clones).
+fn estimate_text_chars(doc: &Document, root: NodeId, cap: usize) -> usize {
+    fn walk(doc: &Document, id: NodeId, acc: &mut usize, cap: usize, depth: usize) {
+        if *acc >= cap || depth > 24 {
+            return;
+        }
+        match doc.node(id).kind {
+            NodeKind::Text => {
+                *acc += doc.node_text(id).trim().chars().count();
+            }
+            NodeKind::Element => {
+                let tag = doc.node(id).tag;
+                if matches!(tag, sym::SCRIPT | sym::STYLE | sym::NOSCRIPT | sym::TEMPLATE) {
+                    return;
+                }
+                for c in doc.children(id) {
+                    walk(doc, c, acc, cap, depth + 1);
+                    if *acc >= cap {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = 0usize;
+    walk(doc, root, &mut acc, cap, 0);
+    acc.min(cap)
 }
