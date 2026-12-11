@@ -90,4 +90,42 @@ async fn mcp_agent_tool_flow() {
     assert_eq!(content.len(), 2);
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["mimeType"], "image/png");
+
+    // Verify new MCP tools: browser_search (fleet) + browser_batch_act + browser_network_rules
+    assert_eq!(
+        handle_mcp_request(
+            &fleet,
+            McpRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(6)),
+                method: "tools/list".into(),
+                params: json!({}),
+            },
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        24
+    );
+
+    let search_resp = handle_mcp_request(
+        &fleet,
+        McpRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(7)),
+            method: "tools/call".into(),
+            params: json!({
+                "name": "browser_search",
+                "arguments": { "query": "readable body text", "provider": "fleet", "limit": 5 }
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let search_txt = search_resp.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(search_txt.contains("MCP Test"));
 }

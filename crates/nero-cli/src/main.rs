@@ -87,6 +87,16 @@ enum Commands {
         #[arg(long, default_value = "wikimedia")]
         provider: String,
     },
+    /// Fast open web search (Wikipedia, Hacker News, or arXiv)
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long, default_value = "wikipedia")]
+        provider: String,
+        #[arg(long)]
+        lang: Option<String>,
+    },
 }
 
 fn parse_device(d: &str) -> BrowserProfile {
@@ -236,6 +246,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let fleet = BrowserFleet::new(FleetConfig::default());
             let res = fleet.search_images(&query, limit, &provider).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Search {
+            query,
+            limit,
+            provider,
+            lang,
+        } => {
+            let fleet = BrowserFleet::new(FleetConfig::default());
+            let res = fleet
+                .search_web(&query, limit, &provider, lang.as_deref())
+                .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }

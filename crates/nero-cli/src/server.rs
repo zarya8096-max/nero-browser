@@ -6,7 +6,7 @@ use axum::{Json, Router};
 use nero_ax::SnapshotMode;
 use nero_cdp::{cdp_router, CdpState};
 use nero_core::NeroError;
-use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput};
+use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput, ResourceRule, RuleAction};
 use nero_mcp::{handle_mcp_request, McpRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,10 +47,15 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/v1/tabs/:id/images/:idx", get(view_tab_image))
         .route("/v1/tabs/:id/gate", get(gate_tab))
         .route("/v1/articles/read", post(batch_read_articles))
+        .route("/v1/search", get(search_web_route))
         .route("/v1/images/search", get(search_images))
         .route("/v1/images/view", post(view_any_image))
+        .route("/v1/network/rules", get(list_network_rules).post(add_network_rule).delete(clear_network_rules))
         .route("/v1/tabs/:id/eval", post(eval_tab))
         .route("/v1/tabs/:id/act", post(act_tab))
+        .route("/v1/tabs/:id/batch-act", post(batch_act_tab))
+        .route("/v1/tabs/:id/back", post(go_back_tab))
+        .route("/v1/tabs/:id/forward", post(go_forward_tab))
         .route("/v1/tabs/:id/screenshot", get(screenshot_tab))
         .route("/v1/tabs/:id/freeze", post(freeze_tab))
         .route("/v1/tabs/:id/thaw", post(thaw_tab))
@@ -450,6 +455,114 @@ async fn act_tab(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let res = st.fleet.act(&id, action).await.map_err(api_err)?;
     Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct BatchActReq {
+    actions: Vec<AgentAction>,
+    #[serde(default = "default_stop_on_err")]
+    stop_on_error: bool,
+}
+fn default_stop_on_err() -> bool {
+    true
+}
+
+async fn batch_act_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<BatchActReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let res = st
+        .fleet
+        .batch_act(&id, req.actions, req.stop_on_error)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+async fn go_back_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let moved = st.fleet.go_back(&id).await.map_err(api_err)?;
+    Ok(Json(json!({ "moved": moved.is_some(), "tab": moved })))
+}
+
+async fn go_forward_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let moved = st.fleet.go_forward(&id).await.map_err(api_err)?;
+    Ok(Json(json!({ "moved": moved.is_some(), "tab": moved })))
+}
+
+#[derive(Deserialize)]
+struct SearchWebQuery {
+    q: String,
+    limit: Option<usize>,
+    provider: Option<String>,
+    lang: Option<String>,
+}
+
+async fn search_web_route(
+    State(st): State<AppState>,
+    Query(q): Query<SearchWebQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let items = st
+        .fleet
+        .search_web(
+            &q.q,
+            q.limit.unwrap_or(10),
+            q.provider.as_deref().unwrap_or("wikipedia"),
+            q.lang.as_deref(),
+        )
+        .await
+        .map_err(api_err)?;
+    Ok(Json(json!({ "count": items.len(), "results": items })))
+}
+
+#[derive(Deserialize)]
+struct AddRuleReq {
+    url_substring: String,
+    #[serde(default = "default_rule_action")]
+    action: String,
+    status: Option<u16>,
+    content_type: Option<String>,
+    body: Option<String>,
+}
+fn default_rule_action() -> String {
+    "block".into()
+}
+
+async fn list_network_rules(State(st): State<AppState>) -> Json<Value> {
+    let rules = st.fleet.list_network_rules();
+    Json(json!({ "count": rules.len(), "rules": rules }))
+}
+
+async fn add_network_rule(
+    State(st): State<AppState>,
+    Json(req): Json<AddRuleReq>,
+) -> Json<Value> {
+    let action = if req.action.eq_ignore_ascii_case("mock") {
+        RuleAction::Mock {
+            status: req.status.unwrap_or(200),
+            content_type: req.content_type.unwrap_or_else(|| "text/plain".into()),
+            body: req.body.unwrap_or_default(),
+        }
+    } else {
+        RuleAction::Block
+    };
+    st.fleet.add_network_rule(ResourceRule {
+        url_substring: req.url_substring,
+        action,
+    });
+    let rules = st.fleet.list_network_rules();
+    Json(json!({ "count": rules.len(), "rules": rules }))
+}
+
+async fn clear_network_rules(State(st): State<AppState>) -> Json<Value> {
+    st.fleet.clear_network_rules();
+    Json(json!({ "cleared": true }))
 }
 
 #[derive(Deserialize)]

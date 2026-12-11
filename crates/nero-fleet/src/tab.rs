@@ -88,12 +88,22 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+pub struct FormSubmission {
+    pub url: String,
+    pub method: String,
+    pub content_type: Option<String>,
+    pub body: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionResult {
     pub ok: bool,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub navigate_to: Option<String>,
+    #[serde(skip)]
+    pub pending_submit: Option<FormSubmission>,
 }
 
 pub struct HotPayload {
@@ -650,6 +660,7 @@ impl Tab {
                     ok: true,
                     detail: format!("scrolled to ({}, {})", self.scroll_x, self.scroll_y),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
             AgentAction::Press { key } => {
@@ -660,11 +671,14 @@ impl Tab {
                 };
                 if key.eq_ignore_ascii_case("Enter") {
                     if let Some(nid) = focused {
-                        if let Some(nav) = self.build_form_submit_url(nid) {
+                        if let Some(sub) = self.build_form_submission(nid) {
+                            let url = sub.url.clone();
+                            let method = sub.method.clone();
                             return Ok(ActionResult {
                                 ok: true,
-                                detail: format!("submitted form via Enter to {nav}"),
-                                navigate_to: Some(nav),
+                                detail: format!("submitted form ({method}) via Enter -> {url}"),
+                                navigate_to: Some(url),
+                                pending_submit: Some(sub),
                             });
                         }
                     }
@@ -673,6 +687,7 @@ impl Tab {
                     ok: true,
                     detail: format!("dispatched key `{key}`"),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
             AgentAction::Focus { target } => {
@@ -682,6 +697,7 @@ impl Tab {
                     ok: true,
                     detail: format!("focused node {}", nid.0),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
             AgentAction::Type {
@@ -697,6 +713,7 @@ impl Tab {
                             ok: false,
                             detail: format!("cannot type into disabled/inert target {target}"),
                             navigate_to: None,
+                            pending_submit: None,
                         });
                     }
                 }
@@ -712,10 +729,22 @@ impl Tab {
                     ok: true,
                     detail: format!("typed into {target}"),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
             AgentAction::Select { target, value } => {
                 let nid = self.resolve_target(&target, &profile)?;
+                {
+                    let doc = self.doc_ref()?;
+                    if doc.is_disabled(nid) || doc.is_inert(nid) {
+                        return Ok(ActionResult {
+                            ok: false,
+                            detail: format!("cannot select disabled/inert target {target}"),
+                            navigate_to: None,
+                            pending_submit: None,
+                        });
+                    }
+                }
                 let doc = self.doc_mut()?;
                 doc.focus(nid);
                 doc.set_form_value(nid, value.clone());
@@ -723,11 +752,12 @@ impl Tab {
                     ok: true,
                     detail: format!("selected `{value}` on {target}"),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
             AgentAction::Click { target, x, y } => {
                 self.ensure_hot(&profile)?;
-                let nid = if let Some(t) = target {
+                let mut nid = if let Some(t) = target {
                     self.resolve_target(&t, &profile)?
                 } else if let (Some(px), Some(py)) = (x, y) {
                     let TabPayload::Hot(h) = &self.payload else {
@@ -739,6 +769,26 @@ impl Tab {
                 } else {
                     return Err(NeroError::RefNotFound("click requires target or (x, y)".into()));
                 };
+
+                // Redirect `<label>` clicks to its associated form control (`for="id"` or nested control)
+                {
+                    let doc = self.doc_ref()?;
+                    if doc.node(nid).tag == sym::LABEL && !doc.is_inert(nid) {
+                        let associated = doc
+                            .get_attr(nid, sym::FOR)
+                            .and_then(|for_id| doc.get_element_by_id(for_id))
+                            .or_else(|| {
+                                doc.descendants(nid).find(|&d| {
+                                    let dn = doc.node(d);
+                                    dn.kind == NodeKind::Element
+                                        && matches!(dn.tag, sym::INPUT | sym::SELECT | sym::TEXTAREA)
+                                })
+                            });
+                        if let Some(ctrl) = associated {
+                            nid = ctrl;
+                        }
+                    }
+                }
 
                 let (tag, href, onclick, is_checkbox, is_radio, is_submit, blocked) = {
                     let doc = self.doc_ref()?;
@@ -763,6 +813,7 @@ impl Tab {
                         ok: false,
                         detail: format!("cannot click disabled/inert <{}> (node {})", tag.as_str(), nid.0),
                         navigate_to: None,
+                        pending_submit: None,
                     });
                 }
 
@@ -777,12 +828,24 @@ impl Tab {
                     }
                 }
 
+                let mut js_nav: Option<String> = None;
                 if let Some(js) = onclick {
-                    let _ = self.eval_js(&js, &profile, cookies);
+                    if let Ok(eval_res) = self.eval_js(&js, &profile, cookies) {
+                        if let Some(next) = eval_res.navigated_to {
+                            js_nav = Some(next);
+                        }
+                    }
                 }
 
                 if let Some(h) = href {
-                    if !h.starts_with('#') && !h.starts_with("javascript:") {
+                    if let Some(js_code) = h.strip_prefix("javascript:") {
+                        let decoded = decode_percent_only(js_code);
+                        if let Ok(eval_res) = self.eval_js(&decoded, &profile, cookies) {
+                            if let Some(next) = eval_res.navigated_to {
+                                js_nav = Some(next);
+                            }
+                        }
+                    } else if !h.starts_with('#') {
                         let resolved = Url::parse(&self.url)
                             .ok()
                             .and_then(|b| b.join(&h).ok())
@@ -792,24 +855,43 @@ impl Tab {
                             ok: true,
                             detail: format!("clicked link <{}> -> {resolved}", tag.as_str()),
                             navigate_to: Some(resolved),
+                            pending_submit: None,
                         });
                     }
                 }
 
                 if is_submit {
-                    if let Some(nav) = self.build_form_submit_url(nid) {
+                    if let Some(sub) = self.build_form_submission(nid) {
+                        let url = sub.url.clone();
+                        let method = sub.method.clone();
                         return Ok(ActionResult {
                             ok: true,
-                            detail: format!("clicked submit -> {nav}"),
-                            navigate_to: Some(nav),
+                            detail: format!("clicked submit ({method}) -> {url}"),
+                            navigate_to: Some(url),
+                            pending_submit: Some(sub),
                         });
                     }
+                }
+
+                if let Some(next) = js_nav {
+                    let resolved = Url::parse(&self.url)
+                        .ok()
+                        .and_then(|b| b.join(&next).ok())
+                        .map(|u| u.to_string())
+                        .unwrap_or(next);
+                    return Ok(ActionResult {
+                        ok: true,
+                        detail: format!("clicked <{}> navigated via JS -> {resolved}", tag.as_str()),
+                        navigate_to: Some(resolved),
+                        pending_submit: None,
+                    });
                 }
 
                 Ok(ActionResult {
                     ok: true,
                     detail: format!("clicked <{}> (node {})", tag.as_str(), nid.0),
                     navigate_to: None,
+                    pending_submit: None,
                 })
             }
         }
@@ -831,13 +913,18 @@ impl Tab {
         Err(NeroError::RefNotFound(target.to_string()))
     }
 
-    fn build_form_submit_url(&mut self, trigger: NodeId) -> Option<String> {
+    fn build_form_submission(&mut self, trigger: NodeId) -> Option<FormSubmission> {
         let base = Url::parse(&self.url).ok()?;
         let doc = self.doc_ref().ok()?;
         let form = doc
             .ancestors(trigger)
             .find(|&a| doc.node(a).tag == sym::FORM)?;
         let action = doc.get_attr(form, sym::ACTION).unwrap_or("");
+        let method = doc
+            .get_attr(form, sym::METHOD)
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
         let mut target_url = if action.is_empty() {
             base
         } else {
@@ -847,22 +934,111 @@ impl Tab {
         let mut pairs = Vec::new();
         for d in doc.descendants(form) {
             let n = doc.node(d);
-            if n.kind == NodeKind::Element
-                && matches!(n.tag, sym::INPUT | sym::TEXTAREA | sym::SELECT)
-            {
-                if let Some(name) = doc.get_attr(d, sym::NAME) {
-                    if !name.is_empty() {
-                        pairs.push((name.to_string(), doc.form_value(d)));
+            if n.kind != NodeKind::Element || doc.is_disabled(d) {
+                continue;
+            }
+            let Some(name) = doc.get_attr(d, sym::NAME) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            match n.tag {
+                sym::INPUT => {
+                    let ty = doc.get_attr(d, sym::TYPE).unwrap_or("text").to_ascii_lowercase();
+                    match ty.as_str() {
+                        "checkbox" | "radio" => {
+                            if !doc.is_checked(d) {
+                                continue;
+                            }
+                            let val = doc
+                                .get_attr(d, sym::VALUE)
+                                .filter(|v| !v.is_empty())
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "on".into());
+                            pairs.push((name.to_string(), val));
+                        }
+                        "button" | "reset" | "file" => continue,
+                        "submit" | "image" => {
+                            if d == trigger {
+                                pairs.push((name.to_string(), doc.form_value(d)));
+                            }
+                        }
+                        _ => {
+                            pairs.push((name.to_string(), doc.form_value(d)));
+                        }
                     }
                 }
+                sym::TEXTAREA | sym::SELECT => {
+                    pairs.push((name.to_string(), doc.form_value(d)));
+                }
+                sym::BUTTON if d == trigger => {
+                    let val = doc
+                        .get_attr(d, sym::VALUE)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| doc.inner_text(d));
+                    pairs.push((name.to_string(), val));
+                }
+                _ => {}
             }
         }
-        if !pairs.is_empty() {
-            let mut qp = target_url.query_pairs_mut();
-            for (k, v) in pairs {
-                qp.append_pair(&k, &v);
+
+        if method == "POST" {
+            let mut dummy = Url::parse("http://localhost/").unwrap();
+            {
+                let mut qp = dummy.query_pairs_mut();
+                for (k, v) in pairs {
+                    qp.append_pair(&k, &v);
+                }
+            }
+            let body = dummy.query().unwrap_or("").as_bytes().to_vec();
+            Some(FormSubmission {
+                url: target_url.to_string(),
+                method: "POST".into(),
+                content_type: Some("application/x-www-form-urlencoded".into()),
+                body: Some(body),
+            })
+        } else {
+            if !pairs.is_empty() {
+                let mut qp = target_url.query_pairs_mut();
+                for (k, v) in pairs {
+                    qp.append_pair(&k, &v);
+                }
+            }
+            Some(FormSubmission {
+                url: target_url.to_string(),
+                method: "GET".into(),
+                content_type: None,
+                body: None,
+            })
+        }
+    }
+}
+
+fn decode_percent_only(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
         }
-        Some(target_url.to_string())
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

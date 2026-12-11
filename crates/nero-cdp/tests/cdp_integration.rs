@@ -94,4 +94,115 @@ async fn cdp_protocol_domains_end_to_end() {
     )
     .await;
     assert!(!shot_resp.result.unwrap()["data"].as_str().unwrap().is_empty());
+
+    // New CDP upgrades: DOM.focus, Input.insertText, Page.getLayoutMetrics, DOM.getNodeForLocation,
+    // Runtime.callFunctionOn with arguments, and Browser.getBrowserContexts
+    let (ctx_resp, _) = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 7,
+            method: "Browser.getBrowserContexts".into(),
+            params: json!({}),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    assert_eq!(ctx_resp.result.unwrap()["browserContextIds"][0], "default");
+
+    let (metrics_resp, _) = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 8,
+            method: "Page.getLayoutMetrics".into(),
+            params: json!({}),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    assert!(metrics_resp.result.unwrap()["layoutViewport"]["clientWidth"].as_f64().unwrap() > 0.0);
+
+    let (call_resp, _) = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 9,
+            method: "Runtime.callFunctionOn".into(),
+            params: json!({
+                "functionDeclaration": "function(a, b) { return a * 10 + b; }",
+                "arguments": [{ "value": 4 }, { "value": 2 }]
+            }),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    assert_eq!(call_resp.result.unwrap()["result"]["value"], 42);
+
+    // Load form page via Page.setDocumentContent, focus input via DOM.focus, insertText via Input.insertText
+    let _ = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 10,
+            method: "Page.setDocumentContent".into(),
+            params: json!({ "html": "<html><body><input id='q' type='text'></body></html>" }),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    let (q_resp, _) = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 11,
+            method: "DOM.querySelector".into(),
+            params: json!({ "nodeId": 1, "selector": "#q" }),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    let q_nid = q_resp.result.unwrap()["nodeId"].as_u64().unwrap();
+    let _ = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 12,
+            method: "DOM.focus".into(),
+            params: json!({ "nodeId": q_nid }),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    let _ = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 13,
+            method: "Input.insertText".into(),
+            params: json!({ "text": "hello cdp" }),
+            session_id: Some(sid.clone()),
+        },
+    )
+    .await;
+    let (val_resp, _) = dispatch_cdp(
+        &fleet,
+        &mut sessions,
+        None,
+        CdpRequest {
+            id: 14,
+            method: "Runtime.evaluate".into(),
+            params: json!({ "expression": "document.getElementById('q').value" }),
+            session_id: Some(sid),
+        },
+    )
+    .await;
+    assert_eq!(val_resp.result.unwrap()["result"]["value"], "hello cdp");
 }

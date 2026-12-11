@@ -1,7 +1,7 @@
 use base64::Engine;
 use nero_ax::SnapshotMode;
 use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput};
-use nero_net::Cookie;
+use nero_net::{Cookie, ResourceRule, RuleAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -378,6 +378,71 @@ async fn call_tool(
             let tab_id = s("tab_id").unwrap_or("");
             Ok(text_block(serde_json::to_string_pretty(&fleet.network_log(tab_id)?).unwrap()))
         }
+        "browser_search" => {
+            let query = s("query").unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let provider = s("provider").unwrap_or("wikipedia");
+            let lang = s("lang");
+            let res = fleet.search_web(query, limit, provider, lang).await?;
+            Ok(text_block(serde_json::to_string_pretty(&res).unwrap()))
+        }
+        "browser_batch_act" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let actions: Vec<AgentAction> = args
+                .get("actions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let stop = args.get("stop_on_error").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = fleet.batch_act(tab_id, actions, stop).await?;
+            Ok(text_block(serde_json::to_string_pretty(&res).unwrap()))
+        }
+        "browser_history" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let dir = s("direction").unwrap_or("list");
+            match dir {
+                "back" => {
+                    let moved = fleet.go_back(tab_id).await?;
+                    Ok(text_block(serde_json::to_string_pretty(&json!({ "moved": moved.is_some(), "tab": moved })).unwrap()))
+                }
+                "forward" => {
+                    let moved = fleet.go_forward(tab_id).await?;
+                    Ok(text_block(serde_json::to_string_pretty(&json!({ "moved": moved.is_some(), "tab": moved })).unwrap()))
+                }
+                "reload" => {
+                    let tab = fleet.reload(tab_id).await?;
+                    Ok(text_block(serde_json::to_string_pretty(&tab).unwrap()))
+                }
+                _ => {
+                    let (idx, entries) = fleet.navigation_history(tab_id)?;
+                    Ok(text_block(serde_json::to_string_pretty(&json!({ "current_index": idx, "entries": entries })).unwrap()))
+                }
+            }
+        }
+        "browser_network_rules" => {
+            let action = s("action").unwrap_or("list");
+            match action {
+                "add" => {
+                    let sub = s("url_substring").unwrap_or("").to_string();
+                    let rule_action = if s("rule_action").unwrap_or("block").eq_ignore_ascii_case("mock") {
+                        RuleAction::Mock {
+                            status: args.get("status").and_then(|v| v.as_u64()).unwrap_or(200) as u16,
+                            content_type: s("content_type").unwrap_or("text/plain").to_string(),
+                            body: s("body").unwrap_or("").to_string(),
+                        }
+                    } else {
+                        RuleAction::Block
+                    };
+                    fleet.add_network_rule(ResourceRule { url_substring: sub, action: rule_action });
+                    Ok(text_block(serde_json::to_string_pretty(&fleet.list_network_rules()).unwrap()))
+                }
+                "clear" => {
+                    fleet.clear_network_rules();
+                    Ok(text_block(json!({ "cleared": true }).to_string()))
+                }
+                _ => Ok(text_block(serde_json::to_string_pretty(&fleet.list_network_rules()).unwrap())),
+            }
+        }
         other => Err(nero_core::NeroError::Cdp {
             code: -32601,
             message: format!("unknown MCP tool: {other}"),
@@ -606,6 +671,61 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "tab_id": { "type": "string" } },
                 "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_search",
+            "description": "Search the open web or across all open tabs in the Nero fleet (provider='wikipedia'|'hn'|'arxiv'|'fleet', optional lang='en'|'fa'|...).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "provider": { "type": "string", "enum": ["wikipedia", "hn", "arxiv", "fleet"] },
+                    "lang": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "browser_batch_act",
+            "description": "Execute a sequence of actions (type, click, select, press, scroll, focus) on a tab in one low-latency round trip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "actions": { "type": "array", "items": { "type": "object" } },
+                    "stop_on_error": { "type": "boolean" }
+                },
+                "required": ["tab_id", "actions"]
+            }
+        },
+        {
+            "name": "browser_history",
+            "description": "Navigate back, forward, reload, or inspect navigation history for a tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["back", "forward", "reload", "list"] }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_network_rules",
+            "description": "Add, list, or clear fleet-wide HTTP request interception rules (block trackers or mock API responses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["add", "list", "clear"] },
+                    "url_substring": { "type": "string" },
+                    "rule_action": { "type": "string", "enum": ["block", "mock"] },
+                    "status": { "type": "integer" },
+                    "content_type": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["action"]
             }
         }
     ])

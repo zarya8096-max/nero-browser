@@ -18,6 +18,7 @@ pub enum JsValue {
     Object(Rc<RefCell<HashMap<String, JsValue>>>),
     Map(Rc<RefCell<HashMap<String, JsValue>>>),
     Set(Rc<RefCell<Vec<JsValue>>>),
+    UrlSearchParams(Rc<RefCell<Vec<(String, String)>>>),
     Promise(Box<JsValue>),
     DomNode(NodeId),
     HostObject(HostKind),
@@ -149,6 +150,16 @@ impl JsValue {
                 .map(|v| v.to_js_string())
                 .collect::<Vec<_>>()
                 .join(","),
+            JsValue::UrlSearchParams(params) => {
+                let mut dummy = url::Url::parse("http://localhost/").unwrap();
+                {
+                    let mut qp = dummy.query_pairs_mut();
+                    for (k, v) in params.borrow().iter() {
+                        qp.append_pair(k, v);
+                    }
+                }
+                dummy.query().unwrap_or("").to_string()
+            }
             JsValue::Object(_)
             | JsValue::Map(_)
             | JsValue::Set(_)
@@ -167,6 +178,7 @@ impl JsValue {
             | JsValue::Object(_)
             | JsValue::Map(_)
             | JsValue::Set(_)
+            | JsValue::UrlSearchParams(_)
             | JsValue::Promise(_)
             | JsValue::DomNode(_)
             | JsValue::HostObject(_) => "object",
@@ -188,6 +200,7 @@ impl JsValue {
             (JsValue::HostObject(a), JsValue::HostObject(b)) => a == b,
             (JsValue::Array(a), JsValue::Array(b)) => Rc::ptr_eq(a, b),
             (JsValue::Object(a), JsValue::Object(b)) => Rc::ptr_eq(a, b),
+            (JsValue::UrlSearchParams(a), JsValue::UrlSearchParams(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -255,6 +268,7 @@ impl JsValue {
                     .map(|v| v.to_json_depth(depth + 1))
                     .collect(),
             ),
+            JsValue::UrlSearchParams(_) => JsonValue::String(self.to_js_string()),
             JsValue::Promise(inner) => inner.to_json_depth(depth + 1),
             JsValue::DomNode(id) => serde_json::json!({ "__domNodeId": id.0 }),
             JsValue::HostObject(k) => JsonValue::String(format!("[HostObject {k:?}]")),

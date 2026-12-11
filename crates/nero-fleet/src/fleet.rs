@@ -11,8 +11,9 @@ use nero_dom::{parse_html, NodeId};
 use nero_js::{ConsoleEntry, EvalResult};
 use nero_layout::BoxModel;
 use nero_net::{
-    fetch_image_for_view, search_web_images, BoundedImageCache, Cookie, CookieJar, FetchRequest,
-    HttpClient, ImageSearchResult, NetworkEntry, ResourceRule, ViewedImage,
+    fetch_image_for_view, search_web, search_web_images, BoundedImageCache, Cookie, CookieJar,
+    FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, ResourceRule, ViewedImage,
+    WebSearchResult,
 };
 use nero_style::{query_selector, query_selector_all, SharedStylesheetCache};
 use parking_lot::{Mutex, RwLock};
@@ -22,6 +23,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchActResult {
+    pub ok: bool,
+    pub results: Vec<ActionResult>,
+    pub tab: TabInfo,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchArticleResult {
@@ -284,6 +292,20 @@ impl BrowserFleet {
     }
 
     pub async fn navigate(&self, tab_id: &str, url: &str) -> Result<TabInfo> {
+        self.navigate_internal(tab_id, FetchRequest::get(url), true).await
+    }
+
+    pub async fn navigate_with_request(&self, tab_id: &str, req: FetchRequest) -> Result<TabInfo> {
+        self.navigate_internal(tab_id, req, true).await
+    }
+
+    async fn navigate_internal(
+        &self,
+        tab_id: &str,
+        req: FetchRequest,
+        push_history: bool,
+    ) -> Result<TabInfo> {
+        let req_method = req.method.clone();
         let tab_arc = self.get_tab(tab_id)?;
         let (ctx_id, tab_extra, profile_override) = {
             let t = tab_arc.lock();
@@ -298,7 +320,6 @@ impl BrowserFleet {
         let mut headers = ctx.extra_headers.read().clone();
         headers.extend(tab_extra);
 
-        let req = FetchRequest::get(url);
         let mut resp = self
             .http
             .fetch(&req, &profile, &ctx.cookies, &headers)
@@ -332,7 +353,7 @@ impl BrowserFleet {
         let net_entry = NetworkEntry {
             request_id: req_id,
             url: resp.final_url.clone(),
-            method: "GET".into(),
+            method: req_method,
             status: resp.status,
             mime_type: resp.content_type.clone(),
             timing_ms: resp.timing_ms,
@@ -352,7 +373,7 @@ impl BrowserFleet {
                 resp.final_url,
                 &html,
                 Vec::new(),
-                true,
+                push_history,
                 run_js,
                 &profile,
                 &ctx.cookies,
@@ -390,7 +411,7 @@ impl BrowserFleet {
 
     pub async fn reload(&self, tab_id: &str) -> Result<TabInfo> {
         let url = self.get_tab(tab_id)?.lock().url.clone();
-        self.navigate(tab_id, &url).await
+        self.navigate_internal(tab_id, FetchRequest::get(url), false).await
     }
 
     pub fn navigation_history(&self, tab_id: &str) -> Result<(usize, Vec<HistoryEntry>)> {
@@ -411,7 +432,35 @@ impl BrowserFleet {
             t.history_index = pos;
             t.history[pos].url.clone()
         };
-        self.navigate(tab_id, &url).await
+        self.navigate_internal(tab_id, FetchRequest::get(url), false).await
+    }
+
+    pub async fn go_back(&self, tab_id: &str) -> Result<Option<TabInfo>> {
+        let url = {
+            let tab = self.get_tab(tab_id)?;
+            let mut t = tab.lock();
+            if t.history_index == 0 {
+                return Ok(None);
+            }
+            t.history_index -= 1;
+            t.history[t.history_index].url.clone()
+        };
+        let info = self.navigate_internal(tab_id, FetchRequest::get(url), false).await?;
+        Ok(Some(info))
+    }
+
+    pub async fn go_forward(&self, tab_id: &str) -> Result<Option<TabInfo>> {
+        let url = {
+            let tab = self.get_tab(tab_id)?;
+            let mut t = tab.lock();
+            if t.history_index + 1 >= t.history.len() {
+                return Ok(None);
+            }
+            t.history_index += 1;
+            t.history[t.history_index].url.clone()
+        };
+        let info = self.navigate_internal(tab_id, FetchRequest::get(url), false).await?;
+        Ok(Some(info))
     }
 
     pub fn snapshot(&self, tab_id: &str, mode: SnapshotMode, max_chars: usize) -> Result<AgentSnapshot> {
@@ -690,10 +739,189 @@ impl BrowserFleet {
             t.perform_action(action, &profile, &ctx.cookies)?
         };
 
+        if let Some(sub) = &res.pending_submit {
+            if sub.method.eq_ignore_ascii_case("POST") {
+                let mut req = FetchRequest::get(sub.url.clone());
+                req.method = "POST".into();
+                if let Some(ct) = &sub.content_type {
+                    req.headers.push(("Content-Type".into(), ct.clone()));
+                }
+                req.body = sub.body.clone();
+                let _ = self.navigate_with_request(tab_id, req).await?;
+                return Ok(res);
+            }
+        }
         if let Some(next_url) = &res.navigate_to {
             let _ = self.navigate(tab_id, next_url).await?;
         }
         Ok(res)
+    }
+
+    pub async fn batch_act(
+        &self,
+        tab_id: &str,
+        actions: Vec<AgentAction>,
+        stop_on_error: bool,
+    ) -> Result<BatchActResult> {
+        let mut results = Vec::with_capacity(actions.len());
+        let mut all_ok = true;
+        for action in actions {
+            let r = self.act(tab_id, action).await?;
+            if !r.ok {
+                all_ok = false;
+                results.push(r);
+                if stop_on_error {
+                    break;
+                }
+            } else {
+                results.push(r);
+            }
+        }
+        let tab = self.tab_info(tab_id)?;
+        Ok(BatchActResult {
+            ok: all_ok,
+            results,
+            tab,
+        })
+    }
+
+    pub async fn search_web(
+        &self,
+        query: &str,
+        limit: usize,
+        provider: &str,
+        lang: Option<&str>,
+    ) -> Result<Vec<WebSearchResult>> {
+        let limit = limit.clamp(1, 30);
+        if provider.eq_ignore_ascii_case("fleet") {
+            let needle = query.trim().to_ascii_lowercase();
+            if needle.is_empty() {
+                return Ok(Vec::new());
+            }
+            let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+            let mut scored: Vec<(u64, WebSearchResult)> = Vec::new();
+            for tab in tabs {
+                let mut t = tab.lock();
+                let was_frozen = matches!(t.payload, TabPayload::Frozen { .. });
+                if t.thaw_to_warm().is_err() {
+                    continue;
+                }
+                let url = t.url.clone();
+                let title = t.title.clone();
+                let body_text = t
+                    .doc_ref()
+                    .ok()
+                    .map(|d| d.inner_text(d.body().unwrap_or_else(|| d.root())))
+                    .unwrap_or_default();
+                if was_frozen {
+                    t.freeze();
+                }
+
+                let t_low = title.to_ascii_lowercase();
+                let u_low = url.to_ascii_lowercase();
+                let b_low = body_text.to_ascii_lowercase();
+                let mut score = 0u64;
+                if t_low.contains(&needle) {
+                    score += 10;
+                }
+                if u_low.contains(&needle) {
+                    score += 5;
+                }
+                if let Some(byte_pos) = b_low.find(&needle) {
+                    score += 2;
+                    let snippet = extract_utf8_snippet(&body_text, byte_pos, 180);
+                    scored.push((
+                        score,
+                        WebSearchResult {
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                            snippet,
+                            provider: "fleet".into(),
+                            published_at: None,
+                            score: Some(score),
+                        },
+                    ));
+                } else if score > 0 {
+                    let snippet = body_text.chars().take(180).collect();
+                    scored.push((
+                        score,
+                        WebSearchResult {
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                            snippet,
+                            provider: "fleet".into(),
+                            published_at: None,
+                            score: Some(score),
+                        },
+                    ));
+                }
+            }
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+            return Ok(scored.into_iter().take(limit).map(|(_, r)| r).collect());
+        }
+
+        let ctx = self.get_context("default")?;
+        let profile = ctx.profile.read().clone();
+        search_web(&self.http, query, limit, provider, lang, &profile, &ctx.cookies).await
+    }
+
+    pub fn focus_node(&self, tab_id: &str, node: NodeId) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_mut()?;
+        if doc.get(node).is_none() {
+            return Err(NeroError::NodeNotFound(node.0));
+        }
+        doc.focus(node);
+        Ok(())
+    }
+
+    pub fn insert_text(&self, tab_id: &str, text: &str) -> Result<bool> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let doc = t.doc_mut()?;
+        let Some(fid) = doc.focused_node else {
+            return Ok(false);
+        };
+        if doc.is_disabled(fid) || doc.is_inert(fid) {
+            return Ok(false);
+        }
+        let next = format!("{}{text}", doc.form_value(fid));
+        doc.set_form_value(fid, next);
+        Ok(true)
+    }
+
+    pub fn hit_test(&self, tab_id: &str, x: f32, y: f32) -> Result<Option<NodeId>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        t.ensure_hot(&profile)?;
+        let TabPayload::Hot(h) = &t.payload else {
+            unreachable!()
+        };
+        Ok(h.layout.hit_test(x, y))
+    }
+
+    pub fn layout_metrics(&self, tab_id: &str) -> Result<(f32, f32, f32, f32, f32, f32)> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        t.ensure_hot(&profile)?;
+        let scroll_x = t.scroll_x;
+        let scroll_y = t.scroll_y;
+        let TabPayload::Hot(h) = &t.payload else {
+            unreachable!()
+        };
+        Ok((
+            h.layout.viewport.width as f32,
+            h.layout.viewport.height as f32,
+            scroll_x,
+            scroll_y,
+            h.layout.viewport.width as f32,
+            h.layout.document_height,
+        ))
     }
 
     pub fn query_selector(&self, tab_id: &str, root: NodeId, selector: &str) -> Result<Option<NodeId>> {
@@ -733,7 +961,7 @@ impl BrowserFleet {
         if doc.get(node).is_none() {
             return Err(NeroError::NodeNotFound(node.0));
         }
-        doc.set_inner_html(node, html);
+        doc.set_outer_html(node, html);
         Ok(())
     }
 
@@ -936,6 +1164,14 @@ impl BrowserFleet {
         self.http.add_rule(rule);
     }
 
+    pub fn list_network_rules(&self) -> Vec<ResourceRule> {
+        self.http.list_rules()
+    }
+
+    pub fn clear_network_rules(&self) {
+        self.http.clear_rules();
+    }
+
     pub fn freeze_tab(&self, tab_id: &str) -> Result<TabInfo> {
         let tab_arc = self.get_tab(tab_id)?;
         let mut t = tab_arc.lock();
@@ -1127,6 +1363,14 @@ impl BrowserFleet {
             self.http.cache.len(),
         )
     }
+}
+
+fn extract_utf8_snippet(text: &str, byte_hint: usize, max_chars: usize) -> String {
+    let mut start = byte_hint.saturating_sub(60).min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    text[start..].chars().take(max_chars).collect()
 }
 
 fn detect_meta_refresh(html: &str) -> Option<String> {

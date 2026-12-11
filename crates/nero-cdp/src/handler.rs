@@ -3,7 +3,7 @@ use nero_ax::SnapshotMode;
 use nero_core::{NeroError, Result};
 use nero_dom::NodeId;
 use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput};
-use nero_net::Cookie;
+use nero_net::{Cookie, ResourceRule, RuleAction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -152,9 +152,34 @@ async fn execute_method(
             fleet.close_all_tabs();
             Ok(json!({}))
         }
+        "Browser.getBrowserContexts" => {
+            Ok(json!({ "browserContextIds": fleet.list_contexts() }))
+        }
 
         // ==================== Target ====================
         "Target.setDiscoverTargets" | "Target.setAutoAttach" => Ok(json!({})),
+        "Target.getTargetInfo" => {
+            let tid = params
+                .get("targetId")
+                .and_then(|v| v.as_str())
+                .or(tab_id)
+                .ok_or_else(|| NeroError::Cdp {
+                    code: -32602,
+                    message: "missing targetId".into(),
+                })?;
+            let t = fleet.tab_info(tid)?;
+            Ok(json!({
+                "targetInfo": {
+                    "targetId": t.id,
+                    "type": "page",
+                    "title": t.title,
+                    "url": t.url,
+                    "attached": true,
+                    "canAccessOpener": false,
+                    "browserContextId": t.context_id
+                }
+            }))
+        }
         "Target.getTargets" => {
             let infos: Vec<Value> = fleet
                 .list_tabs()
@@ -280,6 +305,25 @@ async fn execute_method(
             fleet.navigate_to_history_entry(tid, eid).await?;
             Ok(json!({}))
         }
+        "Page.goBack" => {
+            let tid = require_tab()?;
+            let moved = fleet.go_back(tid).await?;
+            Ok(json!({ "navigated": moved.is_some(), "tab": moved }))
+        }
+        "Page.goForward" => {
+            let tid = require_tab()?;
+            let moved = fleet.go_forward(tid).await?;
+            Ok(json!({ "navigated": moved.is_some(), "tab": moved }))
+        }
+        "Page.getLayoutMetrics" => {
+            let tid = require_tab()?;
+            let (vw, vh, sx, sy, cw, ch) = fleet.layout_metrics(tid)?;
+            Ok(json!({
+                "layoutViewport": { "pageX": sx, "pageY": sy, "clientWidth": vw, "clientHeight": vh },
+                "visualViewport": { "offsetX": 0.0, "offsetY": 0.0, "pageX": sx, "pageY": sy, "clientWidth": vw, "clientHeight": vh, "scale": 1.0 },
+                "contentSize": { "x": 0.0, "y": 0.0, "width": cw, "height": ch }
+            }))
+        }
         "Page.getFrameTree" => {
             let tid = require_tab()?;
             let info = fleet.tab_info(tid)?;
@@ -388,8 +432,18 @@ async fn execute_method(
         "DOM.focus" => {
             let tid = require_tab()?;
             let nid = extract_node_id(params);
-            let _ = fleet.eval_js(tid, &format!("/* focus {} */", nid.0));
+            fleet.focus_node(tid, nid)?;
             Ok(json!({}))
+        }
+        "DOM.getNodeForLocation" => {
+            let tid = require_tab()?;
+            let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            if let Some(nid) = fleet.hit_test(tid, x, y)? {
+                Ok(json!({ "backendNodeId": nid.0, "nodeId": nid.0 + 1 }))
+            } else {
+                Ok(json!({ "backendNodeId": 0, "nodeId": 0 }))
+            }
         }
 
         // ==================== DOMSnapshot ====================
@@ -455,8 +509,29 @@ async fn execute_method(
                 .get("functionDeclaration")
                 .and_then(|v| v.as_str())
                 .unwrap_or("function(){}");
-            let eval = fleet.eval_js(tid, &format!("({decl})()"))?;
-            Ok(json!({ "result": eval.result }))
+            let args_js = params
+                .get("arguments")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|a| {
+                            a.get("value")
+                                .map(|val| serde_json::to_string(val).unwrap_or_else(|_| "null".into()))
+                                .unwrap_or_else(|| "undefined".into())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let eval = fleet.eval_js(tid, &format!("({decl})({args_js})"))?;
+            if let Some(ex) = eval.exception {
+                Ok(json!({
+                    "result": eval.result,
+                    "exceptionDetails": { "text": ex, "lineNumber": 0, "columnNumber": 0 }
+                }))
+            } else {
+                Ok(json!({ "result": eval.result }))
+            }
         }
 
         // ==================== Input ====================
@@ -465,7 +540,8 @@ async fn execute_method(
             let ev_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            if ev_type == "mousePressed" || ev_type == "mouseReleased" {
+            // Fire click once on mouseReleased (prevents double-click on pressed+released)
+            if ev_type == "mouseReleased" {
                 let _ = fleet
                     .act(
                         tid,
@@ -487,7 +563,12 @@ async fn execute_method(
             }
             Ok(json!({}))
         }
-        "Input.insertText" => Ok(json!({})),
+        "Input.insertText" => {
+            let tid = require_tab()?;
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let _ = fleet.insert_text(tid, text)?;
+            Ok(json!({}))
+        }
 
         // ==================== Network & Storage ====================
         "Network.enable" | "Network.disable" => Ok(json!({})),
@@ -745,6 +826,61 @@ async fn execute_method(
         "Nero.escalateTab" => {
             let tid = require_tab()?;
             Ok(serde_json::to_value(fleet.escalate_tab(tid).await?).unwrap())
+        }
+        "Nero.search" => {
+            let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let provider = params.get("provider").and_then(|v| v.as_str()).unwrap_or("wikipedia");
+            let lang = params.get("lang").and_then(|v| v.as_str());
+            let results = fleet.search_web(query, limit, provider, lang).await?;
+            Ok(json!({ "count": results.len(), "results": results }))
+        }
+        "Nero.batchAct" => {
+            let tid = require_tab()?;
+            let actions: Vec<AgentAction> = params
+                .get("actions")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let stop = params
+                .get("stopOnError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Ok(serde_json::to_value(fleet.batch_act(tid, actions, stop).await?).unwrap())
+        }
+        "Nero.addNetworkRule" => {
+            let sub = params
+                .get("urlSubstring")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let kind = params.get("action").and_then(|v| v.as_str()).unwrap_or("block");
+            let action = if kind.eq_ignore_ascii_case("mock") {
+                RuleAction::Mock {
+                    status: params.get("status").and_then(|v| v.as_u64()).unwrap_or(200) as u16,
+                    content_type: params
+                        .get("contentType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("text/plain")
+                        .to_string(),
+                    body: params
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            } else {
+                RuleAction::Block
+            };
+            fleet.add_network_rule(ResourceRule {
+                url_substring: sub,
+                action,
+            });
+            Ok(json!({ "rules": fleet.list_network_rules() }))
+        }
+        "Nero.clearNetworkRules" => {
+            fleet.clear_network_rules();
+            Ok(json!({ "ok": true }))
         }
 
         // Gracefully no-op common Playwright/Puppeteer init domains

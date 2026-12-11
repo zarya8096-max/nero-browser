@@ -690,25 +690,34 @@ impl Parser {
                     prefix: true,
                 })
             }
-            Token::New => {
-                self.bump();
-                let callee = self.parse_primary()?;
-                let args = if matches!(self.peek(), Token::LParen) {
-                    self.parse_args()?
-                } else {
-                    Vec::new()
-                };
-                Ok(Expr::New {
-                    callee: Box::new(callee),
-                    args,
-                })
-            }
             _ => self.parse_postfix(),
         }
     }
 
     fn parse_postfix(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_primary()?;
+        let mut expr = if self.eat(&Token::New) {
+            let mut callee = self.parse_primary()?;
+            while matches!(self.peek(), Token::Dot) {
+                self.bump();
+                let prop = self.bump_prop_name()?;
+                callee = Expr::Member {
+                    object: Box::new(callee),
+                    property: prop,
+                    optional: false,
+                };
+            }
+            let args = if matches!(self.peek(), Token::LParen) {
+                self.parse_args()?
+            } else {
+                Vec::new()
+            };
+            Expr::New {
+                callee: Box::new(callee),
+                args,
+            }
+        } else {
+            self.parse_primary()?
+        };
         loop {
             match self.peek() {
                 Token::Dot | Token::OptChain => {

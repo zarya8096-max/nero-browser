@@ -22,8 +22,8 @@
 - ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `58.28 MB` رم واقعی (`5.25 KB` به ازای هر تب!)** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا (~۲۱۰ مگابایت HTML خام) در تنها `151.79 MB` رم!**
 - ✅ **کنترلر سخت سقف رم (`--max-memory-mb 900`)** با رصد لحظه‌ای RSS سیستم‌عامل
 - ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در ۱۴ دامنه + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
-- ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۰ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision!)
-- ✅ **مقاله‌خوان فوق‌سریع + جست‌وجو و مشاهده کم‌مصرف تصاویر**
+- ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۴ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision، جست‌وجوی وب و ماکروهای چندمرحله‌ای!)
+- ✅ **مقاله‌خوان فوق‌سریع + جست‌وجوی وب و تصاویر با دقت بالا** (`wikipedia` فارسی/جهانی، `hn`، `arxiv`، `wikimedia`، `nasa`، و جست‌وجوی داخلی ناوگان تب‌ها)
 
 ---
 
@@ -65,8 +65,8 @@
 - **پارسر HTML5 و انکدینگ فارسی/جهانی:** پشتیبانی از ۱۴۰+ انتیتی HTML5 (از جمله نیم‌فاصله `&zwnj;`)، دیکودر Pure-Rust برای **UTF-8 / Windows-1252 / Windows-1256 (سایت‌های قدیمی فارسی)**، ریدایرکت خودکار `<meta http-equiv="refresh">` و رفتار دقیق فرم‌ها (`<select>`، گروه رادیوها، `<fieldset disabled>` و `[inert]`).
 - **موتور CSS3/4 و Layout بدون GPU:** پشتیبانی از متغیرهای CSS (`--var` / `var()`), کلاس‌های Escapeشده **Tailwind** (مثل `.w-1\/2`), `calc()`، `rgb()/rgba()/hsl()`، `@media`، `box-sizing`، Containing Block واقعی برای `position: absolute/fixed/relative`، چیدمان افقی جدول و `display: grid`، تشخیص دقیق `.sr-only` و اسکرین‌شات PNG/SVG بدون نیاز به GPU/Skia.
 - **درخت دسترسی کرومیوم (`AXTree`) و شناسه‌های `@e1`:** خروجی استاندارد `Accessibility.getFullAXTree` همراه با `AccName 1.2` و `aria-describedby` برای کاهش ۹۰ درصدی مصرف توکن LLM.
-- **موتور جاوااسکریپت ES6+ امن (`nero-js`):** پشتیبانی از `this`، Function Hoisting، Destructuring، Spread، `switch`، `do..while`، `Map`/`Set`، `Promise.resolve().then()`، `addEventListener`، و محافظ عمق بازگشت و بودجه گام برای جلوگیری از کرش روی اسکریپت‌های مخرب.
-- **استک شبکه TLS 1.3 با پروفایل Chrome 134:** ترتیب دقیق هدرهای کروم (`Sec-CH-UA`, `Sec-Fetch-*`)، کوکی‌جار ایزوله RFC 6265 برای هر `BrowserContext`، دیکودر Pure-Rust `gzip`/`deflate` و قوانین مسدودسازی/ماک درخواست‌ها.
+- **موتور جاوااسکریپت ES6+ امن (`nero-js`):** پشتیبانی از `this`، Function Hoisting، Destructuring، Spread، `switch`، `do..while`، `Map`/`Set`، `URLSearchParams`، `closest`/`matches`/`contains`، `insertAdjacentHTML`/`outerHTML`، زنجیره‌سازی `new Ctor().prop`، `Promise.resolve().then()`، `addEventListener`، و سندباکس سختگیرانه بودجه گام (بدون امکان فرار در `try/catch`).
+- **استک شبکه TLS 1.3 با پروفایل Chrome 134:** ترتیب دقیق هدرهای کروم (`Sec-CH-UA`, `Sec-Fetch-*`)، کوکی‌جار دقیق RFC 6265 (پشتیبانی `Expires`/`Max-Age` و مرز مسیر) برای هر `BrowserContext`، فرم‌های واقعی HTML5 (`POST`/`GET`)، کلیک روی `<label>` و لینک‌های `javascript:`، دیکودر Pure-Rust `gzip`/`deflate`، قوانین مسدودسازی/ماک و جست‌وجوی وب باز (`wikipedia`, `hn`, `arxiv`, `fleet`).
 
 ### 2. ابزارهای تخصصی ایجنت‌های هوش مصنوعی
 - **مقاله‌خوان فوق‌سریع (`Readability`) + خواندن موازی دسته‌ای:** حذف خودکار منوها، سایدبارها، دکمه‌های ویرایش (`.mw-editsection`) و تبلیغات مستقیم از روی Arena DOM، استخراج عنوان دقیق، نویسنده، زمان مطالعه، تخمین توکن LLM، جداول GFM Markdown، لیست‌ها، بلوک‌های کد، نقل‌قول‌ها و پشتیبانی از `articleBody` در JSON-LD برای صفحات SPA.
@@ -76,7 +76,7 @@
 
 ### 3. چهار رابط آماده برای هر نوع اکوسیستم
 - **Chrome DevTools Protocol (CDP v1.3):** سازگار با Playwright، Puppeteer و ابزارهای CDP روی `/json/version` و `ws://.../devtools/browser`.
-- **Native MCP Server (۲۰ ابزار):** هم روی `stdio` (`nero-browser mcp`) برای Claude/Cursor/Antigravity/Codex و هم روی HTTP (`POST /mcp`).
+- **Native MCP Server (۲۴ ابزار):** هم روی `stdio` (`nero-browser mcp`) برای Claude/Cursor/Antigravity/Codex و هم روی HTTP (`POST /mcp`)، شامل `browser_search`، `browser_batch_act`، `browser_history` و `browser_network_rules`.
 - **REST API + متریک‌های Prometheus (`/metrics`) + داشبورد زنده (`/`):** رصد لحظه‌ای رم، لایه‌های تب‌ها، تست استرس ۱٬۰۰۰ تب و بازرسی AXTree مستقیم از مرورگر.
 
 ---
@@ -112,7 +112,10 @@ nero-browser fetch https://example.com --format interactive
 nero-browser images https://example.com --query chart
 
 # جست‌وجوی سریع عکس
-nero-browser img-search "persian architecture" --limit 5
+nero-browser img-search "تخت جمشید" --limit 5
+
+# جست‌وجوی سریع وب (ویکی‌پدیا فارسی/انگلیسی، هکرنیوز یا arXiv)
+nero-browser search "تخت جمشید" --provider wikipedia --lang fa --limit 5
 
 # اجرای جاوااسکریپت روی DOM صفحه
 nero-browser eval https://example.com "document.title"
@@ -146,7 +149,7 @@ nero-browser eval https://example.com "document.title"
 | `nero-net` | کلاینت async HTTP/1.1 + TLS 1.3، کوکی‌جار RFC 6265، دیکودر gzip/Windows-1256، کَش ۱۶MB تصاویر |
 | `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، کنترلر سقف رم و پل Chromium |
 | `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در ۱۴ دامنه |
-| `nero-mcp` | سرور بومی Model Context Protocol با ۲۰ ابزار و پشتیبانی Vision |
+| `nero-mcp` | سرور بومی Model Context Protocol با ۲۴ ابزار و پشتیبانی Vision |
 | `nero-cli` | باینری `nero-browser`، REST API، داشبورد زنده و بنچمارکر |
 
 ---

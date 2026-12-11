@@ -56,6 +56,7 @@ impl CookieJar {
         let mut domain = default_domain;
         let mut path = default_path(url.path());
         let mut expires = None;
+        let mut has_max_age = false;
         let mut http_only = false;
         let mut secure = false;
         let mut same_site = "Lax".to_string();
@@ -79,7 +80,15 @@ impl CookieJar {
                     }
                     "max-age" => {
                         if let Ok(secs) = v.parse::<i64>() {
+                            has_max_age = true;
                             expires = Some(Utc::now().timestamp() + secs);
+                        }
+                    }
+                    "expires" => {
+                        if !has_max_age {
+                            if let Some(ts) = parse_http_date(v) {
+                                expires = Some(ts);
+                            }
                         }
                     }
                     "samesite" => {
@@ -128,7 +137,7 @@ impl CookieJar {
             if c.http_only && !include_http_only {
                 continue;
             }
-            if domain_matches(&host, &c.domain) && path.starts_with(&c.path) {
+            if domain_matches(&host, &c.domain) && path_matches(path, &c.path) {
                 pairs.push(format!("{}={}", c.name, c.value));
             }
         }
@@ -149,7 +158,7 @@ impl CookieJar {
             .filter(|c| {
                 parsed.iter().any(|u| {
                     let h = u.host_str().unwrap_or("").to_ascii_lowercase();
-                    domain_matches(&h, &c.domain) && u.path().starts_with(&c.path)
+                    domain_matches(&h, &c.domain) && path_matches(u.path(), &c.path)
                 })
             })
             .cloned()
@@ -171,6 +180,33 @@ impl CookieJar {
     }
 }
 
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let req_p = if req_path.is_empty() { "/" } else { req_path };
+    if req_p == cookie_path {
+        return true;
+    }
+    if req_p.starts_with(cookie_path) {
+        return cookie_path.ends_with('/') || req_p.as_bytes().get(cookie_path.len()) == Some(&b'/');
+    }
+    false
+}
+
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let mut s = raw.trim().to_string();
+    if s.ends_with("GMT") || s.ends_with("UTC") {
+        s.truncate(s.len() - 3);
+        s.push_str("+0000");
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(&s) {
+        return Some(dt.timestamp());
+    }
+    // Support Netscape dashed format like "Thu, 01-Jan-1970 00:00:00 +0000"
+    let normalized = s.replace('-', " ");
+    chrono::DateTime::parse_from_rfc2822(&normalized)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
 fn domain_matches(host: &str, cookie_domain: &str) -> bool {
     if host == cookie_domain {
         return true;
@@ -185,5 +221,32 @@ fn default_path(path: &str) -> String {
     match path.rfind('/') {
         Some(0) | None => "/".into(),
         Some(idx) => path[..idx].to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6265_expires_deletion_and_path_boundaries() {
+        let jar = CookieJar::new();
+        let u_app = Url::parse("https://example.com/app/home").unwrap();
+        let u_apple = Url::parse("https://example.com/apple").unwrap();
+
+        jar.parse_set_cookie(&u_app, "sid=abc; Path=/app");
+        assert_eq!(jar.cookie_header_for(&u_app, true), "sid=abc");
+        assert_eq!(jar.cookie_header_for(&u_apple, true), "");
+
+        // Past Expires deletes existing cookie
+        jar.parse_set_cookie(&u_app, "sid=; Path=/app; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(jar.cookie_header_for(&u_app, true), "");
+
+        // Netscape dashed Expires + Max-Age precedence
+        jar.parse_set_cookie(
+            &u_app,
+            "keep=1; Path=/app; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Max-Age=3600",
+        );
+        assert_eq!(jar.cookie_header_for(&u_app, true), "keep=1");
     }
 }

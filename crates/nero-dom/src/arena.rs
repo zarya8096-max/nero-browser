@@ -792,6 +792,91 @@ impl Document {
         self.import_children_from(&frag, frag.root(), id, 0);
     }
 
+    pub fn set_outer_html(&mut self, id: NodeId, html: &str) {
+        let Some(parent) = self.nodes.get(id.index()).and_then(|n| n.parent) else {
+            self.set_inner_html(id, html);
+            return;
+        };
+        let frag = crate::parser::parse_fragment(html);
+        for src_child in frag.children(frag.root()) {
+            if let Some(new_id) = self.import_node_from(&frag, src_child, 0) {
+                self.insert_before(parent, new_id, Some(id));
+            }
+        }
+        self.detach_node(id);
+    }
+
+    pub fn insert_adjacent_html(&mut self, id: NodeId, position: &str, html: &str) -> bool {
+        let Some(node) = self.nodes.get(id.index()) else {
+            return false;
+        };
+        let pos_lower = position.to_ascii_lowercase();
+        let frag = crate::parser::parse_fragment(html);
+        match pos_lower.as_str() {
+            "beforebegin" => {
+                let Some(parent) = node.parent else {
+                    return false;
+                };
+                for src_child in frag.children(frag.root()) {
+                    if let Some(new_id) = self.import_node_from(&frag, src_child, 0) {
+                        self.insert_before(parent, new_id, Some(id));
+                    }
+                }
+                true
+            }
+            "afterbegin" => {
+                let first = node.first_child;
+                let imported: Vec<NodeId> = frag
+                    .children(frag.root())
+                    .filter_map(|c| self.import_node_from(&frag, c, 0))
+                    .collect();
+                for new_id in imported {
+                    self.insert_before(id, new_id, first);
+                }
+                true
+            }
+            "beforeend" => {
+                self.import_children_from(&frag, frag.root(), id, 0);
+                true
+            }
+            "afterend" => {
+                let Some(parent) = node.parent else {
+                    return false;
+                };
+                let next = node.next_sibling;
+                for src_child in frag.children(frag.root()) {
+                    if let Some(new_id) = self.import_node_from(&frag, src_child, 0) {
+                        self.insert_before(parent, new_id, next);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn import_node_from(&mut self, src: &Document, src_id: NodeId, depth: usize) -> Option<NodeId> {
+        if depth > 128 {
+            return None;
+        }
+        let n = src.node(src_id);
+        match n.kind {
+            NodeKind::Element => {
+                let attrs: Vec<(Sym, String)> = src
+                    .attrs_iter(src_id)
+                    .map(|(k, v)| (k, v.to_string()))
+                    .collect();
+                let el = self.create_element_with_attrs(n.tag, &attrs);
+                self.import_children_from(src, src_id, el, depth + 1);
+                Some(el)
+            }
+            NodeKind::Text => Some(self.create_text(src.node_text(src_id))),
+            NodeKind::Comment => Some(self.create_comment(src.node_text(src_id))),
+            NodeKind::Doctype => Some(self.create_doctype(src.node_text(src_id))),
+            NodeKind::Document => None,
+        }
+    }
+
     fn import_children_from(
         &mut self,
         src: &Document,
@@ -803,23 +888,9 @@ impl Document {
             return;
         }
         for src_child in src.children(src_parent) {
-            let n = src.node(src_child);
-            let new_id = match n.kind {
-                NodeKind::Element => {
-                    let attrs: Vec<(Sym, String)> = src
-                        .attrs_iter(src_child)
-                        .map(|(k, v)| (k, v.to_string()))
-                        .collect();
-                    let el = self.create_element_with_attrs(n.tag, &attrs);
-                    self.import_children_from(src, src_child, el, depth + 1);
-                    el
-                }
-                NodeKind::Text => self.create_text(src.node_text(src_child)),
-                NodeKind::Comment => self.create_comment(src.node_text(src_child)),
-                NodeKind::Doctype => self.create_doctype(src.node_text(src_child)),
-                NodeKind::Document => continue,
-            };
-            self.append_child(dst_parent, new_id);
+            if let Some(new_id) = self.import_node_from(src, src_child, depth) {
+                self.append_child(dst_parent, new_id);
+            }
         }
     }
 
@@ -1102,4 +1173,33 @@ pub fn collapse_whitespace(s: &str) -> String {
         out.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::parse_html;
+
+    #[test]
+    fn outer_html_and_insert_adjacent_html_work_accurately() {
+        let mut doc = parse_html("<html><body><div id='box'><span id='mid'>M</span></div></body></html>");
+        let mid = doc.get_element_by_id("mid").unwrap();
+        assert!(doc.insert_adjacent_html(mid, "beforebegin", "<p>B</p>"));
+        assert!(doc.insert_adjacent_html(mid, "afterbegin", "<em>S</em>"));
+        assert!(doc.insert_adjacent_html(mid, "beforeend", "<strong>E</strong>"));
+        assert!(doc.insert_adjacent_html(mid, "afterend", "<u>A</u>"));
+        assert!(!doc.insert_adjacent_html(mid, "invalid", "<i>X</i>"));
+
+        let box_el = doc.get_element_by_id("box").unwrap();
+        assert_eq!(
+            doc.inner_html(box_el),
+            "<p>B</p><span id=\"mid\"><em>S</em>M<strong>E</strong></span><u>A</u>"
+        );
+
+        doc.set_outer_html(mid, "<section>Replaced</section><b>Two</b>");
+        assert!(doc.get_element_by_id("mid").is_none());
+        assert_eq!(
+            doc.inner_html(box_el),
+            "<p>B</p><section>Replaced</section><b>Two</b><u>A</u>"
+        );
+    }
 }

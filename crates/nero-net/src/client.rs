@@ -201,6 +201,10 @@ impl HttpClient {
         self.rules.write().clear();
     }
 
+    pub fn list_rules(&self) -> Vec<ResourceRule> {
+        self.rules.read().clone()
+    }
+
     pub async fn fetch(
         &self,
         req: &FetchRequest,
@@ -288,6 +292,7 @@ impl HttpClient {
             .map_err(|e| NeroError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let mut method = req.method.clone();
         let mut body = req.body.clone();
+        let mut req_headers = req.headers.clone();
 
         for _hop in 0..10 {
             let raw = tokio::time::timeout(
@@ -295,7 +300,7 @@ impl HttpClient {
                 self.send_single(
                     &current_url,
                     &method,
-                    &req.headers,
+                    &req_headers,
                     extra_headers,
                     body.as_deref(),
                     profile,
@@ -323,6 +328,10 @@ impl HttpClient {
                         if matches!(raw.status, 301..=303) {
                             method = "GET".into();
                             body = None;
+                            req_headers.retain(|(k, _)| {
+                                !k.eq_ignore_ascii_case("content-type")
+                                    && !k.eq_ignore_ascii_case("content-length")
+                            });
                         }
                         continue;
                     }
@@ -418,7 +427,15 @@ impl HttpClient {
             }
         }
         if let Some(b) = body {
-            ordered_headers.push(("Content-Length".into(), b.len().to_string()));
+            let cl_val = b.len().to_string();
+            if let Some(existing) = ordered_headers
+                .iter_mut()
+                .find(|(ek, _)| ek.eq_ignore_ascii_case("content-length"))
+            {
+                existing.1 = cl_val;
+            } else {
+                ordered_headers.push(("Content-Length".into(), cl_val));
+            }
         }
 
         let mut wire = String::with_capacity(512);
@@ -547,6 +564,14 @@ fn parse_http_response(raw: &[u8]) -> Result<RawHttpResponse> {
     }
 
     let raw_body = &raw[split + 4..];
+    if status == 204 || status == 304 || raw_body.is_empty() {
+        return Ok(RawHttpResponse {
+            status,
+            headers,
+            content_type,
+            body: Bytes::new(),
+        });
+    }
     let body_bytes = if is_chunked {
         decode_chunked(raw_body)
     } else {
