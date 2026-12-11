@@ -84,13 +84,14 @@ impl LayoutTree {
 
         if let Some(root) = doc.body().or_else(|| doc.document_element()) {
             let avail_w = viewport.width as f32;
-            let height = tree.layout_node(doc, styles, root, 0.0, 0.0, avail_w);
+            let height = tree.layout_node(doc, styles, root, 0.0, 0.0, avail_w, 0);
             tree.document_height = height.max(viewport.height as f32);
         }
 
         tree
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_node(
         &mut self,
         doc: &Document,
@@ -99,7 +100,11 @@ impl LayoutTree {
         x: f32,
         y: f32,
         avail_w: f32,
+        depth: usize,
     ) -> f32 {
+        if depth > 128 {
+            return 0.0;
+        }
         let node = doc.node(id);
         if node.kind != NodeKind::Element {
             return 0.0;
@@ -189,7 +194,7 @@ impl LayoutTree {
                     }
                     if is_flex_row {
                         let slot_w = inner_w / flex_child_count as f32;
-                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, slot_w);
+                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, slot_w, depth + 1);
                         cursor_x += slot_w;
                         row_h = row_h.max(ch);
                     } else if matches!(cst.display, Display::Inline | Display::InlineBlock) {
@@ -206,7 +211,7 @@ impl LayoutTree {
                             cursor_y += row_h.max(st.line_height);
                             row_h = 0.0;
                         }
-                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, inner_w);
+                        let ch = self.layout_node(doc, styles, child, cursor_x, cursor_y, inner_w, depth + 1);
                         let actual_w = self.boxes.get(&child).map(|b| b.rect.width).unwrap_or(est_w);
                         cursor_x += actual_w + 6.0;
                         row_h = row_h.max(ch);
@@ -216,7 +221,7 @@ impl LayoutTree {
                             cursor_x = inner_x;
                             row_h = 0.0;
                         }
-                        let ch = self.layout_node(doc, styles, child, inner_x, cursor_y, inner_w);
+                        let ch = self.layout_node(doc, styles, child, inner_x, cursor_y, inner_w, depth + 1);
                         if !matches!(cst.position, Position::Absolute | Position::Fixed) {
                             cursor_y += ch;
                         }

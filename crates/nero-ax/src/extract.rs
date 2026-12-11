@@ -241,7 +241,7 @@ pub fn extract_page(doc: &Document, ax: &AXTree, page_url: &str) -> PageExtract 
 pub fn document_to_markdown(doc: &Document, base: &Option<Url>) -> String {
     let mut out = String::with_capacity(1024);
     let root = doc.body().unwrap_or_else(|| doc.root());
-    render_md_node(doc, root, base, &mut out);
+    render_md_node(doc, root, base, &mut out, 0);
     // Normalize excessive blank lines
     let mut clean = String::with_capacity(out.len());
     let mut blank_run = 0usize;
@@ -261,7 +261,10 @@ pub fn document_to_markdown(doc: &Document, base: &Option<Url>) -> String {
     clean.trim().to_string()
 }
 
-fn render_md_node(doc: &Document, id: NodeId, base: &Option<Url>, out: &mut String) {
+fn render_md_node(doc: &Document, id: NodeId, base: &Option<Url>, out: &mut String, depth: usize) {
+    if depth > 128 {
+        return;
+    }
     let n = doc.node(id);
     match n.kind {
         NodeKind::Text => {
@@ -290,7 +293,7 @@ fn render_md_node(doc: &Document, id: NodeId, base: &Option<Url>, out: &mut Stri
                 sym::P => {
                     out.push_str("\n\n");
                     for c in doc.children(id) {
-                        render_md_node(doc, c, base, out);
+                        render_md_node(doc, c, base, out, depth + 1);
                     }
                     out.push_str("\n\n");
                 }
@@ -299,7 +302,7 @@ fn render_md_node(doc: &Document, id: NodeId, base: &Option<Url>, out: &mut Stri
                 sym::LI => {
                     out.push_str("\n- ");
                     for c in doc.children(id) {
-                        render_md_node(doc, c, base, out);
+                        render_md_node(doc, c, base, out, depth + 1);
                     }
                 }
                 sym::A => {
@@ -342,7 +345,7 @@ fn render_md_node(doc: &Document, id: NodeId, base: &Option<Url>, out: &mut Stri
                         out.push('\n');
                     }
                     for c in doc.children(id) {
-                        render_md_node(doc, c, base, out);
+                        render_md_node(doc, c, base, out, depth + 1);
                     }
                     if is_block {
                         out.push('\n');

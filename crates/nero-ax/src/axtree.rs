@@ -346,12 +346,15 @@ impl<'a> AXBuilder<'a> {
         let start = self.doc.body().unwrap_or_else(|| self.doc.root());
         let mut child_ids = Vec::new();
         for c in self.doc.children(start) {
-            self.visit(c, &root_id, &mut child_ids);
+            self.visit(c, &root_id, &mut child_ids, 0);
         }
         self.nodes[root_idx].child_ids = child_ids;
     }
 
-    fn visit(&mut self, id: NodeId, parent_ax_id: &str, parent_children: &mut Vec<String>) {
+    fn visit(&mut self, id: NodeId, parent_ax_id: &str, parent_children: &mut Vec<String>, depth: usize) {
+        if depth > 128 {
+            return;
+        }
         let node = self.doc.node(id);
         match node.kind {
             NodeKind::Text => {
@@ -487,7 +490,7 @@ impl<'a> AXBuilder<'a> {
                 if !skip_children {
                     let mut child_ids = Vec::new();
                     for c in self.doc.children(id) {
-                        self.visit(c, &ax_id, &mut child_ids);
+                        self.visit(c, &ax_id, &mut child_ids, depth + 1);
                     }
                     self.nodes[my_idx].child_ids = child_ids;
                 }

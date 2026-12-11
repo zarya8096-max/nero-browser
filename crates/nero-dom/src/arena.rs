@@ -636,18 +636,21 @@ impl Document {
 
     pub fn text_content(&self, root: NodeId) -> String {
         let mut out = String::new();
-        self.collect_text(root, &mut out, false);
+        self.collect_text(root, &mut out, false, 0);
         out
     }
 
     /// Rendered text excluding `<script>`, `<style>`, `<noscript>`, `<template>`, and `[hidden]`.
     pub fn inner_text(&self, root: NodeId) -> String {
         let mut out = String::new();
-        self.collect_text(root, &mut out, true);
+        self.collect_text(root, &mut out, true, 0);
         collapse_whitespace(&out)
     }
 
-    fn collect_text(&self, id: NodeId, out: &mut String, skip_non_rendered: bool) {
+    fn collect_text(&self, id: NodeId, out: &mut String, skip_non_rendered: bool, depth: usize) {
+        if depth > 128 {
+            return;
+        }
         let n = &self.nodes[id.index()];
         match n.kind {
             NodeKind::Text => {
@@ -672,7 +675,7 @@ impl Document {
                     out.push(' ');
                 }
                 for child in self.children(id) {
-                    self.collect_text(child, out, skip_non_rendered);
+                    self.collect_text(child, out, skip_non_rendered, depth + 1);
                 }
                 if skip_non_rendered && is_block && !out.ends_with('\n') {
                     out.push(' ');
@@ -680,7 +683,7 @@ impl Document {
             }
             NodeKind::Document => {
                 for child in self.children(id) {
-                    self.collect_text(child, out, skip_non_rendered);
+                    self.collect_text(child, out, skip_non_rendered, depth + 1);
                 }
             }
             _ => {}
@@ -702,24 +705,33 @@ impl Document {
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
         for child in self.children(id) {
-            self.serialize_node(child, &mut out);
+            self.serialize_node(child, &mut out, 0);
         }
         out
     }
 
     pub fn outer_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.serialize_node(id, &mut out);
+        self.serialize_node(id, &mut out, 0);
         out
     }
 
     pub fn set_inner_html(&mut self, id: NodeId, html: &str) {
         self.remove_all_children(id);
         let frag = crate::parser::parse_fragment(html);
-        self.import_children_from(&frag, frag.root(), id);
+        self.import_children_from(&frag, frag.root(), id, 0);
     }
 
-    fn import_children_from(&mut self, src: &Document, src_parent: NodeId, dst_parent: NodeId) {
+    fn import_children_from(
+        &mut self,
+        src: &Document,
+        src_parent: NodeId,
+        dst_parent: NodeId,
+        depth: usize,
+    ) {
+        if depth > 128 {
+            return;
+        }
         for src_child in src.children(src_parent) {
             let n = src.node(src_child);
             let new_id = match n.kind {
@@ -729,7 +741,7 @@ impl Document {
                         .map(|(k, v)| (k, v.to_string()))
                         .collect();
                     let el = self.create_element_with_attrs(n.tag, &attrs);
-                    self.import_children_from(src, src_child, el);
+                    self.import_children_from(src, src_child, el, depth + 1);
                     el
                 }
                 NodeKind::Text => self.create_text(src.node_text(src_child)),
@@ -741,12 +753,15 @@ impl Document {
         }
     }
 
-    fn serialize_node(&self, id: NodeId, out: &mut String) {
+    fn serialize_node(&self, id: NodeId, out: &mut String, depth: usize) {
+        if depth > 128 {
+            return;
+        }
         let n = &self.nodes[id.index()];
         match n.kind {
             NodeKind::Document => {
                 for c in self.children(id) {
-                    self.serialize_node(c, out);
+                    self.serialize_node(c, out, depth + 1);
                 }
             }
             NodeKind::Doctype => {
@@ -786,7 +801,7 @@ impl Document {
                 out.push('>');
                 if !is_void_tag(n.tag) {
                     for c in self.children(id) {
-                        self.serialize_node(c, out);
+                        self.serialize_node(c, out, depth + 1);
                     }
                     out.push_str("</");
                     out.push_str(tag);
@@ -855,14 +870,9 @@ impl Document {
     }
 
     pub fn get_element_by_id(&self, target_id: &str) -> Option<NodeId> {
-        for id in self.descendants(NodeId::DOCUMENT) {
-            if self.nodes[id.index()].kind == NodeKind::Element
-                && self.id_attr(id) == Some(target_id)
-            {
-                return Some(id);
-            }
-        }
-        None
+        self.descendants(NodeId::DOCUMENT).find(|&id| {
+            self.nodes[id.index()].kind == NodeKind::Element && self.id_attr(id) == Some(target_id)
+        })
     }
 
     /// Reclaims excess Vec/String slack capacity when transitioning a tab to Warm tier.

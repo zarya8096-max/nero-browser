@@ -96,7 +96,7 @@ pub fn extract_page_images(
             }
             sym::SOURCE => {
                 if let Some(srcset) = doc.get_attr_str(id, "srcset") {
-                    if let Some(cand) = srcset.split(',').last().and_then(|c| c.split_whitespace().next()) {
+                    if let Some(cand) = srcset.split(',').next_back().and_then(|c| c.split_whitespace().next()) {
                         let resolved = resolve_url(&base, cand);
                         push_img(PageImage {
                             index: 0,

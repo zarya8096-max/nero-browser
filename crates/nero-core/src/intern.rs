@@ -154,7 +154,7 @@ macro_rules! define_preinterned {
     ($($ident:ident => $lit:literal),* $(,)?) => {
         const PREINTERNED: &[&str] = &[$($lit),*];
 
-        #[allow(non_camel_case_types, dead_code)]
+        #[allow(non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
         #[repr(u32)]
         enum PreIdx {
             $($ident,)*

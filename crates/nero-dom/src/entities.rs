@@ -28,8 +28,10 @@ pub fn decode_entities(input: &str) -> Cow<'_, str> {
 
 fn parse_entity(slice: &str) -> Option<(Cow<'static, str>, usize)> {
     let rest = &slice[1..];
-    let semi_limit = rest.len().min(32);
-    let semi = rest[..semi_limit].find(';')?;
+    let bytes = rest.as_bytes();
+    let semi_limit = bytes.len().min(32);
+    // Byte-safe scan prevents panicking when byte index 32 lands inside a multi-byte UTF-8 char (e.g. Persian/emoji)
+    let semi = memchr::memchr(b';', &bytes[..semi_limit])?;
     let body = &rest[..semi];
     let consumed = 1 + semi + 1;
 

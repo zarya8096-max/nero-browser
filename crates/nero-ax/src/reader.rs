@@ -161,6 +161,7 @@ pub fn extract_article(doc: &Document, page_url: &str) -> Article {
         &mut code_blocks,
         &mut quotes,
         &mut images,
+        0,
     );
 
     flush_section(&mut sections, &mut cur_heading, &mut cur_sec_buf);
@@ -400,13 +401,9 @@ fn is_boilerplate_node(doc: &Document, id: NodeId) -> bool {
         doc.class_attr(id).unwrap_or("")
     )
     .to_ascii_lowercase();
-    if ["cookie-banner", "newsletter-signup", "social-share", "advertisement", "ad-slot", "comments-section"]
+    ["cookie-banner", "newsletter-signup", "social-share", "advertisement", "ad-slot", "comments-section"]
         .iter()
         .any(|pat| id_cls.contains(pat))
-    {
-        return true;
-    }
-    false
 }
 
 fn find_first_h1(doc: &Document, root: NodeId) -> Option<NodeId> {
@@ -427,7 +424,11 @@ fn extract_content_recursive(
     code_blocks: &mut Vec<String>,
     quotes: &mut Vec<String>,
     images: &mut Vec<ArticleImage>,
+    depth: usize,
 ) {
+    if depth > 128 {
+        return;
+    }
     let n = doc.node(id);
     match n.kind {
         NodeKind::Text => {
@@ -469,7 +470,7 @@ fn extract_content_recursive(
                         for c in doc.children(id) {
                             extract_content_recursive(
                                 doc, c, base, md, plain, sections, cur_heading, cur_sec_buf,
-                                code_blocks, quotes, images,
+                                code_blocks, quotes, images, depth + 1,
                             );
                         }
                         md.push_str("\n\n");
@@ -484,7 +485,7 @@ fn extract_content_recursive(
                     for c in doc.children(id) {
                         extract_content_recursive(
                             doc, c, base, md, plain, sections, cur_heading, cur_sec_buf,
-                            code_blocks, quotes, images,
+                            code_blocks, quotes, images, depth + 1,
                         );
                     }
                 }
@@ -572,7 +573,7 @@ fn extract_content_recursive(
                     for c in doc.children(id) {
                         extract_content_recursive(
                             doc, c, base, md, plain, sections, cur_heading, cur_sec_buf,
-                            code_blocks, quotes, images,
+                            code_blocks, quotes, images, depth + 1,
                         );
                     }
                 }
@@ -617,7 +618,7 @@ pub(crate) fn best_img_src(doc: &Document, id: NodeId, base: &Option<Url>) -> Op
         .or_else(|| {
             doc.get_attr_str(id, "srcset").and_then(|ss| {
                 ss.split(',')
-                    .last()
+                    .next_back()
                     .and_then(|cand| cand.split_whitespace().next())
             })
         })?;

@@ -42,7 +42,7 @@ pub fn decompress_zlib(input: &[u8]) -> Result<Vec<u8>> {
     }
     let cmf = input[0];
     let flg = input[1];
-    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8 | flg as u16) % 31) != 0 {
+    if (cmf & 0x0F) != 8 || !(((cmf as u16) << 8 | flg as u16).is_multiple_of(31)) {
         return Err(NeroError::Compression("invalid zlib header".into()));
     }
     let start = if flg & 0x20 != 0 { 6 } else { 2 };

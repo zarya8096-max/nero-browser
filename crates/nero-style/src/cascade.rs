@@ -224,7 +224,7 @@ impl StyleEngine {
         }
 
         let mut styles = HashMap::with_capacity(doc.node_count() / 2);
-        Self::compute_recursive(doc, doc.root(), None, &sheets, viewport, &mut styles);
+        Self::compute_recursive(doc, doc.root(), None, &sheets, viewport, &mut styles, 0);
         StyleTree { styles }
     }
 
@@ -235,7 +235,11 @@ impl StyleEngine {
         sheets: &[Arc<Stylesheet>],
         viewport: Viewport,
         out: &mut HashMap<NodeId, ComputedStyle>,
+        depth: usize,
     ) {
+        if depth > 128 {
+            return;
+        }
         let node = doc.node(id);
         let current_style = if node.kind == NodeKind::Element {
             let mut st = default_ua_style(doc, id, parent_style);
@@ -303,7 +307,15 @@ impl StyleEngine {
         }
 
         for child in doc.children(id) {
-            Self::compute_recursive(doc, child, current_style.as_ref(), sheets, viewport, out);
+            Self::compute_recursive(
+                doc,
+                child,
+                current_style.as_ref(),
+                sheets,
+                viewport,
+                out,
+                depth + 1,
+            );
         }
     }
 }
@@ -563,7 +575,36 @@ fn parse_edges(v: &str, basis: f32, font_size: f32) -> Option<Edges> {
 }
 
 pub fn parse_color(v: &str) -> Option<Color> {
-    let tok = v.split_ascii_whitespace().next()?;
+    let trimmed = v.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("rgba(")
+        .or_else(|| trimmed.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let nums: Vec<f32> = inner
+            .split([',', '/', ' '])
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.trim().parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            let a = if nums.len() >= 4 {
+                if nums[3] <= 1.0 {
+                    (nums[3].clamp(0.0, 1.0) * 255.0).round() as u8
+                } else {
+                    nums[3].clamp(0.0, 255.0) as u8
+                }
+            } else {
+                255
+            };
+            return Some(Color {
+                r: nums[0].clamp(0.0, 255.0) as u8,
+                g: nums[1].clamp(0.0, 255.0) as u8,
+                b: nums[2].clamp(0.0, 255.0) as u8,
+                a,
+            });
+        }
+    }
+    let tok = trimmed.split_ascii_whitespace().next()?;
     if let Some(hex) = tok.strip_prefix('#') {
         return match hex.len() {
             3 => {

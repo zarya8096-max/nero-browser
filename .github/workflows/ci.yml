@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check || true
+      - name: Run Clippy lints (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --workspace
       - name: Build release binary

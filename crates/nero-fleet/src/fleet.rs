@@ -227,7 +227,7 @@ impl BrowserFleet {
         }
         let info = tab.info();
         self.tabs.write().insert(tab_id, Arc::new(Mutex::new(tab)));
-        if !freeze_immediately || seq % 128 == 0 {
+        if !freeze_immediately || seq.is_multiple_of(128) {
             self.enforce_memory_budget();
         }
         Ok(info)
@@ -414,7 +414,7 @@ impl BrowserFleet {
             t.last_touched_seq = seq;
             t.ensure_hot(&profile)?;
             match &t.payload {
-                TabPayload::Hot { ax, .. } => ax.nodes.clone(),
+                TabPayload::Hot(h) => h.ax.nodes.clone(),
                 _ => Vec::new(),
             }
         };
@@ -533,10 +533,8 @@ impl BrowserFleet {
         let url = t.url.clone();
         t.thaw_to_warm()?;
         let imgs = match &t.payload {
-            TabPayload::Hot { doc, layout, .. } => {
-                extract_page_images(doc, Some(layout), &url, query)
-            }
-            TabPayload::Warm { doc, .. } => extract_page_images(doc, None, &url, query),
+            TabPayload::Hot(h) => extract_page_images(&h.doc, Some(&h.layout), &url, query),
+            TabPayload::Warm(w) => extract_page_images(&w.doc, None, &url, query),
             TabPayload::Frozen { .. } => unreachable!(),
         };
         Ok(imgs)
@@ -603,10 +601,10 @@ impl BrowserFleet {
                 }
                 let url = t.url.clone();
                 let imgs = match &t.payload {
-                    TabPayload::Hot { doc, layout, .. } => {
-                        extract_page_images(doc, Some(layout), &url, Some(query))
+                    TabPayload::Hot(h) => {
+                        extract_page_images(&h.doc, Some(&h.layout), &url, Some(query))
                     }
-                    TabPayload::Warm { doc, .. } => extract_page_images(doc, None, &url, Some(query)),
+                    TabPayload::Warm(w) => extract_page_images(&w.doc, None, &url, Some(query)),
                     TabPayload::Frozen { .. } => Vec::new(),
                 };
                 for img in imgs {
@@ -755,10 +753,10 @@ impl BrowserFleet {
         let profile = self.get_context(&ctx_id)?.profile.read().clone();
         let mut t = tab_arc.lock();
         t.ensure_hot(&profile)?;
-        let TabPayload::Hot { layout, .. } = &t.payload else {
+        let TabPayload::Hot(h) = &t.payload else {
             unreachable!()
         };
-        layout
+        h.layout
             .get(node)
             .map(|b| b.box_model)
             .ok_or(NeroError::NodeNotFound(node.0))
@@ -770,10 +768,10 @@ impl BrowserFleet {
         let profile = self.get_context(&ctx_id)?.profile.read().clone();
         let mut t = tab_arc.lock();
         t.ensure_hot(&profile)?;
-        let TabPayload::Hot { styles, .. } = &t.payload else {
+        let TabPayload::Hot(h) = &t.payload else {
             unreachable!()
         };
-        styles
+        h.styles
             .get(node)
             .map(|s| s.to_cdp_properties())
             .ok_or(NeroError::NodeNotFound(node.0))
@@ -784,7 +782,7 @@ impl BrowserFleet {
         let mut t = tab_arc.lock();
         let url = t.url.clone();
         let doc = t.doc_ref()?;
-        Ok(serialize_cdp_node(doc, doc.root(), &url, depth))
+        Ok(serialize_cdp_node(doc, doc.root(), &url, depth, 0))
     }
 
     pub fn screenshot_png(&self, tab_id: &str) -> Result<Vec<u8>> {
@@ -938,7 +936,7 @@ impl BrowserFleet {
                 (seq, t)
             })
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         let mut frozen = 0usize;
         for (_, tab) in ranked.into_iter().skip(keep_active) {
@@ -1079,6 +1077,7 @@ fn serialize_cdp_node(
     id: NodeId,
     url: &str,
     depth: i32,
+    cur_depth: usize,
 ) -> serde_json::Value {
     let n = doc.node(id);
     let (node_type, node_name, local_name, node_value) = match n.kind {
@@ -1103,11 +1102,11 @@ fn serialize_cdp_node(
     }
 
     let child_count = doc.children(id).count();
-    let children: Option<Vec<serde_json::Value>> = if depth != 0 {
+    let children: Option<Vec<serde_json::Value>> = if depth != 0 && cur_depth < 64 {
         let next_depth = if depth < 0 { -1 } else { depth - 1 };
         Some(
             doc.children(id)
-                .map(|c| serialize_cdp_node(doc, c, url, next_depth))
+                .map(|c| serialize_cdp_node(doc, c, url, next_depth, cur_depth + 1))
                 .collect(),
         )
     } else {

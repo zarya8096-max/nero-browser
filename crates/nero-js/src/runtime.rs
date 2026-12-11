@@ -57,6 +57,7 @@ pub struct JsRuntime<'a, 'b> {
     global: Rc<RefCell<Scope>>,
     steps: usize,
     max_steps: usize,
+    call_depth: usize,
     started_at: Instant,
 }
 
@@ -67,6 +68,7 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
             global: Self::build_global_scope(),
             steps: 0,
             max_steps: 250_000,
+            call_depth: 0,
             started_at: Instant::now(),
         };
 
@@ -1009,22 +1011,39 @@ impl<'a, 'b> JsRuntime<'a, 'b> {
     fn call_value(&mut self, func: &JsValue, args: Vec<JsValue>) -> Result<JsValue> {
         match func {
             JsValue::Function(f) => {
+                // Keep recursion safely bounded even on small 2 MB worker stacks in debug builds
+                if self.call_depth >= 48 {
+                    return Err(NeroError::JavaScript(
+                        "RangeError: Maximum call stack size exceeded".into(),
+                    ));
+                }
+                self.call_depth += 1;
                 let fn_scope = Scope::new(Some(Rc::clone(&f.env)));
                 for (i, p) in f.params.iter().enumerate() {
                     let v = args.get(i).cloned().unwrap_or(JsValue::Undefined);
                     Scope::define(&fn_scope, p, v);
                 }
+                let mut ret = Ok(JsValue::Undefined);
                 for stmt in &f.body {
-                    match self.exec_stmt(stmt, &fn_scope)? {
-                        (_, Flow::None) => {}
-                        (_, Flow::Return(v)) => return Ok(v),
-                        (_, Flow::Throw(e)) => {
-                            return Err(NeroError::JavaScript(e.to_js_string()))
+                    match self.exec_stmt(stmt, &fn_scope) {
+                        Ok((_, Flow::None)) => {}
+                        Ok((_, Flow::Return(v))) => {
+                            ret = Ok(v);
+                            break;
                         }
-                        _ => break,
+                        Ok((_, Flow::Throw(e))) => {
+                            ret = Err(NeroError::JavaScript(e.to_js_string()));
+                            break;
+                        }
+                        Ok(_) => break,
+                        Err(e) => {
+                            ret = Err(e);
+                            break;
+                        }
                     }
                 }
-                Ok(JsValue::Undefined)
+                self.call_depth -= 1;
+                ret
             }
             JsValue::NativeFn(name) => self.call_native_global(name, args),
             _ => Err(NeroError::JavaScript("value is not a function".into())),

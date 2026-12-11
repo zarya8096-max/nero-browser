@@ -96,18 +96,24 @@ pub struct ActionResult {
     pub navigate_to: Option<String>,
 }
 
+pub struct HotPayload {
+    pub doc: Document,
+    pub styles: StyleTree,
+    pub layout: LayoutTree,
+    pub ax: AXTree,
+    pub external_sheets: Vec<Arc<Stylesheet>>,
+}
+
+pub struct WarmPayload {
+    pub doc: Document,
+    pub external_sheets: Vec<Arc<Stylesheet>>,
+}
+
+/// Compact 3-tier tab payload. Boxing `Hot` and `Warm` shrinks every `Frozen` tab struct
+/// by ~390 bytes (~4 MB saved per 10,000 frozen tabs).
 pub enum TabPayload {
-    Hot {
-        doc: Document,
-        styles: StyleTree,
-        layout: LayoutTree,
-        ax: AXTree,
-        external_sheets: Vec<Arc<Stylesheet>>,
-    },
-    Warm {
-        doc: Document,
-        external_sheets: Vec<Arc<Stylesheet>>,
-    },
+    Hot(Box<HotPayload>),
+    Warm(Box<WarmPayload>),
     Frozen {
         compressed_dom: Box<[u8]>,
         raw_dom_bytes: usize,
@@ -146,10 +152,10 @@ impl Tab {
             context_id,
             url: "about:blank".into(),
             title: String::new(),
-            payload: TabPayload::Warm {
+            payload: TabPayload::Warm(Box::new(WarmPayload {
                 doc,
                 external_sheets: Vec::new(),
-            },
+            })),
             history: vec![HistoryEntry {
                 id: 1,
                 url: "about:blank".into(),
@@ -176,22 +182,23 @@ impl Tab {
             return TabTier::Escalated;
         }
         match &self.payload {
-            TabPayload::Hot { .. } => TabTier::Hot,
-            TabPayload::Warm { .. } => TabTier::Warm,
+            TabPayload::Hot(_) => TabTier::Hot,
+            TabPayload::Warm(_) => TabTier::Warm,
             TabPayload::Frozen { .. } => TabTier::Frozen,
         }
     }
 
     pub fn node_count(&self) -> usize {
         match &self.payload {
-            TabPayload::Hot { doc, .. } | TabPayload::Warm { doc, .. } => doc.node_count(),
+            TabPayload::Hot(h) => h.doc.node_count(),
+            TabPayload::Warm(w) => w.doc.node_count(),
             TabPayload::Frozen { node_count, .. } => *node_count,
         }
     }
 
     pub fn interactive_ref_count(&self) -> usize {
         match &self.payload {
-            TabPayload::Hot { ax, .. } => ax.refs.len(),
+            TabPayload::Hot(h) => h.ax.refs.len(),
             _ => 0,
         }
     }
@@ -226,14 +233,14 @@ impl Tab {
             + self.last_response_body.as_ref().map(|b| b.capacity()).unwrap_or(0);
 
         let payload_bytes = match &self.payload {
-            TabPayload::Hot {
-                doc,
-                styles,
-                layout,
-                ax,
-                ..
-            } => doc.memory_bytes() + styles.memory_bytes() + layout.memory_bytes() + ax.memory_bytes(),
-            TabPayload::Warm { doc, .. } => doc.memory_bytes(),
+            TabPayload::Hot(h) => {
+                std::mem::size_of::<HotPayload>()
+                    + h.doc.memory_bytes()
+                    + h.styles.memory_bytes()
+                    + h.layout.memory_bytes()
+                    + h.ax.memory_bytes()
+            }
+            TabPayload::Warm(w) => std::mem::size_of::<WarmPayload>() + w.doc.memory_bytes(),
             TabPayload::Frozen { compressed_dom, .. } => compressed_dom.len(),
         };
 
@@ -241,6 +248,7 @@ impl Tab {
     }
 
     /// Loads HTML into the tab (leaving it in Warm tier to minimize burst memory usage).
+    #[allow(clippy::too_many_arguments)]
     pub fn load_html(
         &mut self,
         url: String,
@@ -315,10 +323,10 @@ impl Tab {
             }
         }
 
-        self.payload = TabPayload::Warm {
+        self.payload = TabPayload::Warm(Box::new(WarmPayload {
             doc,
             external_sheets,
-        };
+        }));
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
 
@@ -364,16 +372,17 @@ impl Tab {
             },
         );
         match prev {
-            TabPayload::Hot {
-                mut doc,
-                external_sheets,
-                ..
-            } => {
+            TabPayload::Hot(h) => {
+                let HotPayload {
+                    mut doc,
+                    external_sheets,
+                    ..
+                } = *h;
                 doc.shrink_to_fit();
-                self.payload = TabPayload::Warm {
+                self.payload = TabPayload::Warm(Box::new(WarmPayload {
                     doc,
                     external_sheets,
-                };
+                }));
                 self.last_response_body = None;
                 true
             }
@@ -399,15 +408,8 @@ impl Tab {
             },
         );
         let (doc, external_sheets) = match prev {
-            TabPayload::Hot {
-                doc,
-                external_sheets,
-                ..
-            } => (doc, external_sheets),
-            TabPayload::Warm {
-                doc,
-                external_sheets,
-            } => (doc, external_sheets),
+            TabPayload::Hot(h) => (h.doc, h.external_sheets),
+            TabPayload::Warm(w) => (w.doc, w.external_sheets),
             TabPayload::Frozen { .. } => unreachable!(),
         };
         let raw_dom_bytes = doc.memory_bytes();
@@ -444,10 +446,10 @@ impl Tab {
                 ..
             } => {
                 let doc = Document::from_frozen_bytes(&compressed_dom)?;
-                self.payload = TabPayload::Warm {
+                self.payload = TabPayload::Warm(Box::new(WarmPayload {
                     doc,
                     external_sheets,
-                };
+                }));
                 Ok(())
             }
             other => {
@@ -459,7 +461,7 @@ impl Tab {
 
     /// Ensures the tab is in Hot tier (DOM + StyleTree + LayoutTree + AXTree materialized).
     pub fn ensure_hot(&mut self, default_profile: &BrowserProfile) -> Result<()> {
-        if matches!(self.payload, TabPayload::Hot { .. }) {
+        if matches!(self.payload, TabPayload::Hot(_)) {
             return Ok(());
         }
         self.thaw_to_warm()?;
@@ -479,20 +481,21 @@ impl Tab {
             },
         );
         match prev {
-            TabPayload::Warm {
-                doc,
-                external_sheets,
-            } => {
+            TabPayload::Warm(w) => {
+                let WarmPayload {
+                    doc,
+                    external_sheets,
+                } = *w;
                 let styles = StyleEngine::compute(&doc, &external_sheets, viewport);
                 let layout = LayoutTree::compute(&doc, &styles, viewport);
                 let ax = AXTree::build(&doc, &styles, &layout, &self.url);
-                self.payload = TabPayload::Hot {
+                self.payload = TabPayload::Hot(Box::new(HotPayload {
                     doc,
                     styles,
                     layout,
                     ax,
                     external_sheets,
-                };
+                }));
                 Ok(())
             }
             other => {
@@ -507,7 +510,7 @@ impl Tab {
         // Invalidate stale layout/ax if currently Hot by demoting to Warm
         self.demote_to_warm();
         match &mut self.payload {
-            TabPayload::Warm { doc, .. } => Ok(doc),
+            TabPayload::Warm(w) => Ok(&mut w.doc),
             _ => unreachable!(),
         }
     }
@@ -515,7 +518,8 @@ impl Tab {
     pub fn doc_ref(&mut self) -> Result<&Document> {
         self.thaw_to_warm()?;
         match &self.payload {
-            TabPayload::Hot { doc, .. } | TabPayload::Warm { doc, .. } => Ok(doc),
+            TabPayload::Hot(h) => Ok(&h.doc),
+            TabPayload::Warm(w) => Ok(&w.doc),
             TabPayload::Frozen { .. } => unreachable!(),
         }
     }
@@ -527,63 +531,51 @@ impl Tab {
         profile: &BrowserProfile,
     ) -> Result<AgentSnapshot> {
         self.ensure_hot(profile)?;
-        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+        let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
         if mode == SnapshotMode::Markdown {
-            let ext = extract_page(doc, ax, &self.url);
-            let mut text = ext.markdown;
-            if text.len() > max_chars {
-                text.truncate(max_chars);
-            }
+            let ext = extract_page(&h.doc, &h.ax, &self.url);
+            // UTF-8 safe char truncation (prevents panics on Persian/Unicode text)
+            let text = if ext.markdown.chars().count() > max_chars {
+                ext.markdown.chars().take(max_chars).collect()
+            } else {
+                ext.markdown
+            };
             return Ok(AgentSnapshot {
                 url: self.url.clone(),
                 title: self.title.clone(),
                 mode,
                 text,
-                interactive_count: ax.refs.len(),
-                refs: ax.refs.clone(),
+                interactive_count: h.ax.refs.len(),
+                refs: h.ax.refs.clone(),
             });
         }
-        Ok(ax.render_snapshot(&self.url, &self.title, mode, max_chars))
+        Ok(h.ax.render_snapshot(&self.url, &self.title, mode, max_chars))
     }
 
     pub fn extract(&mut self, profile: &BrowserProfile) -> Result<PageExtract> {
         self.ensure_hot(profile)?;
-        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+        let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
-        Ok(extract_page(doc, ax, &self.url))
+        Ok(extract_page(&h.doc, &h.ax, &self.url))
     }
 
     pub fn screenshot_png(&mut self, profile: &BrowserProfile) -> Result<Vec<u8>> {
         self.ensure_hot(profile)?;
-        let TabPayload::Hot {
-            doc,
-            styles,
-            layout,
-            ax,
-            ..
-        } = &self.payload
-        else {
+        let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
-        Ok(render_png(doc, styles, layout, &ax.node_to_ref))
+        Ok(render_png(&h.doc, &h.styles, &h.layout, &h.ax.node_to_ref))
     }
 
     pub fn screenshot_svg(&mut self, profile: &BrowserProfile) -> Result<String> {
         self.ensure_hot(profile)?;
-        let TabPayload::Hot {
-            doc,
-            styles,
-            layout,
-            ax,
-            ..
-        } = &self.payload
-        else {
+        let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
-        Ok(render_svg(doc, styles, layout, &ax.node_to_ref))
+        Ok(render_svg(&h.doc, &h.styles, &h.layout, &h.ax.node_to_ref))
     }
 
     pub fn eval_js(
@@ -602,9 +594,10 @@ impl Tab {
 
         self.thaw_to_warm()?;
         self.demote_to_warm();
-        let TabPayload::Warm { doc, .. } = &mut self.payload else {
+        let TabPayload::Warm(w) = &mut self.payload else {
             unreachable!()
         };
+        let doc = &mut w.doc;
 
         let mut url_copy = self.url.clone();
         let (res, new_cookies, new_title) = {
@@ -662,7 +655,7 @@ impl Tab {
             AgentAction::Press { key } => {
                 self.ensure_hot(&profile)?;
                 let focused = match &self.payload {
-                    TabPayload::Hot { doc, .. } => doc.focused_node,
+                    TabPayload::Hot(h) => h.doc.focused_node,
                     _ => None,
                 };
                 if key.eq_ignore_ascii_case("Enter") {
@@ -727,10 +720,10 @@ impl Tab {
                 let nid = if let Some(t) = target {
                     self.resolve_target(&t, &profile)?
                 } else if let (Some(px), Some(py)) = (x, y) {
-                    let TabPayload::Hot { layout, .. } = &self.payload else {
+                    let TabPayload::Hot(h) = &self.payload else {
                         unreachable!()
                     };
-                    layout
+                    h.layout
                         .hit_test(px, py)
                         .ok_or_else(|| NeroError::RefNotFound(format!("no element at ({px}, {py})")))?
                 } else {
@@ -803,15 +796,15 @@ impl Tab {
 
     fn resolve_target(&mut self, target: &str, profile: &BrowserProfile) -> Result<NodeId> {
         self.ensure_hot(profile)?;
-        let TabPayload::Hot { doc, ax, .. } = &self.payload else {
+        let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
         if target.starts_with('@') || target.starts_with('e') && target[1..].chars().all(|c| c.is_ascii_digit()) {
-            if let Some(nid) = ax.resolve_ref(target) {
+            if let Some(nid) = h.ax.resolve_ref(target) {
                 return Ok(nid);
             }
         }
-        if let Ok(Some(nid)) = query_selector(doc, doc.root(), target) {
+        if let Ok(Some(nid)) = query_selector(&h.doc, h.doc.root(), target) {
             return Ok(nid);
         }
         Err(NeroError::RefNotFound(target.to_string()))

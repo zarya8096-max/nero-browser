@@ -108,6 +108,7 @@ pub struct MemoryReport {
 }
 
 impl MemoryReport {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         budget: &MemoryBudget,
         hot_tabs: usize,

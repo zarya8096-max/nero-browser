@@ -274,7 +274,7 @@ impl HttpClient {
                 }
             }
 
-            if req.follow_redirects && matches!(raw.status, 301 | 302 | 303 | 307 | 308) {
+            if req.follow_redirects && matches!(raw.status, 301..=303 | 307 | 308) {
                 if let Some((_, loc)) = raw
                     .headers
                     .iter()
@@ -282,7 +282,7 @@ impl HttpClient {
                 {
                     if let Ok(next) = current_url.join(loc) {
                         current_url = next;
-                        if matches!(raw.status, 301 | 302 | 303) {
+                        if matches!(raw.status, 301..=303) {
                             method = "GET".into();
                             body = None;
                         }
@@ -343,33 +343,50 @@ impl HttpClient {
             None => host.to_string(),
         };
 
-        // Construct exact Chromium 134 HTTP/1.1 wire header order
-        let mut wire = String::with_capacity(512);
-        wire.push_str(&format!("{method} {path_and_query} HTTP/1.1\r\n"));
-        wire.push_str(&format!("Host: {host_header}\r\n"));
-        wire.push_str("Connection: close\r\n");
-        wire.push_str(&format!("sec-ch-ua: {}\r\n", profile.sec_ch_ua));
-        wire.push_str(&format!("sec-ch-ua-mobile: {}\r\n", profile.sec_ch_ua_mobile));
-        wire.push_str(&format!("sec-ch-ua-platform: {}\r\n", profile.sec_ch_ua_platform));
-        wire.push_str("Upgrade-Insecure-Requests: 1\r\n");
-        wire.push_str(&format!("User-Agent: {}\r\n", profile.user_agent));
-        wire.push_str("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n");
-        wire.push_str("Sec-Fetch-Site: none\r\n");
-        wire.push_str("Sec-Fetch-Mode: navigate\r\n");
-        wire.push_str("Sec-Fetch-User: ?1\r\n");
-        wire.push_str("Sec-Fetch-Dest: document\r\n");
-        wire.push_str("Accept-Encoding: gzip, deflate\r\n");
-        wire.push_str(&format!("Accept-Language: {}\r\n", profile.accept_language));
+        // Construct exact Chromium 134 HTTP/1.1 wire header order, deduplicating overrides
+        let mut ordered_headers: Vec<(String, String)> = vec![
+            ("Host".into(), host_header),
+            ("Connection".into(), "close".into()),
+            ("sec-ch-ua".into(), profile.sec_ch_ua.clone()),
+            ("sec-ch-ua-mobile".into(), profile.sec_ch_ua_mobile.clone()),
+            ("sec-ch-ua-platform".into(), profile.sec_ch_ua_platform.clone()),
+            ("Upgrade-Insecure-Requests".into(), "1".into()),
+            ("User-Agent".into(), profile.user_agent.clone()),
+            (
+                "Accept".into(),
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8".into(),
+            ),
+            ("Sec-Fetch-Site".into(), "none".into()),
+            ("Sec-Fetch-Mode".into(), "navigate".into()),
+            ("Sec-Fetch-User".into(), "?1".into()),
+            ("Sec-Fetch-Dest".into(), "document".into()),
+            ("Accept-Encoding".into(), "gzip, deflate".into()),
+            ("Accept-Language".into(), profile.accept_language.clone()),
+        ];
 
         let cookie_hdr = cookies.cookie_header_for(url, true);
         if !cookie_hdr.is_empty() {
-            wire.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
+            ordered_headers.push(("Cookie".into(), cookie_hdr));
         }
+
         for (k, v) in extra_headers.iter().chain(req_headers.iter()) {
-            wire.push_str(&format!("{k}: {v}\r\n"));
+            if let Some(existing) = ordered_headers
+                .iter_mut()
+                .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            {
+                existing.1 = v.clone();
+            } else {
+                ordered_headers.push((k.clone(), v.clone()));
+            }
         }
         if let Some(b) = body {
-            wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
+            ordered_headers.push(("Content-Length".into(), b.len().to_string()));
+        }
+
+        let mut wire = String::with_capacity(512);
+        wire.push_str(&format!("{method} {path_and_query} HTTP/1.1\r\n"));
+        for (k, v) in ordered_headers {
+            wire.push_str(&format!("{k}: {v}\r\n"));
         }
         wire.push_str("\r\n");
 

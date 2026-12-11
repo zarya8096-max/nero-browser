@@ -166,12 +166,13 @@ fn direct_label_text(doc: &Document, id: NodeId) -> String {
             }
         }
     }
-    if s.len() > 96 {
-        s.truncate(96);
+    if s.chars().count() > 96 {
+        s = s.chars().take(96).collect();
     }
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, c: Color) {
     for y in y0..y1.min(h) {
         let row = y * w * 4;
@@ -185,6 +186,7 @@ fn fill_rect(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_rect(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, c: Color) {
     if x1 <= x0 || y1 <= y0 {
         return;
@@ -210,6 +212,7 @@ fn put_px(fb: &mut [u8], w: usize, h: usize, x: usize, y: usize, c: Color) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_ascii_text(fb: &mut [u8], w: usize, h: usize, mut x: usize, y: usize, text: &str, c: Color, max_x: usize) {
     for ch in text.chars() {
         if x + 5 >= max_x.min(w) {
