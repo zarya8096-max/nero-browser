@@ -1,16 +1,18 @@
 use nero_cdp::{dispatch_cdp, handler::{CdpRequest, CdpSessionTable}};
 use nero_fleet::{BrowserFleet, FleetConfig};
+use parking_lot::Mutex;
 use serde_json::json;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn cdp_protocol_domains_end_to_end() {
     let fleet = BrowserFleet::new(FleetConfig::default());
-    let mut sessions = CdpSessionTable::default();
+    let sessions = Arc::new(Mutex::new(CdpSessionTable::default()));
 
     // Browser.getVersion
     let (resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 1,
@@ -26,7 +28,7 @@ async fn cdp_protocol_domains_end_to_end() {
     // Target.createTarget + attachToTarget
     let (resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 2,
@@ -40,7 +42,7 @@ async fn cdp_protocol_domains_end_to_end() {
 
     let (resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 3,
@@ -55,7 +57,7 @@ async fn cdp_protocol_domains_end_to_end() {
     // DOM.getDocument + Accessibility.getFullAXTree + Runtime.evaluate + Page.captureScreenshot
     let (dom_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 4,
@@ -69,7 +71,7 @@ async fn cdp_protocol_domains_end_to_end() {
 
     let (ax_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 5,
@@ -83,7 +85,7 @@ async fn cdp_protocol_domains_end_to_end() {
 
     let (shot_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 6,
@@ -99,7 +101,7 @@ async fn cdp_protocol_domains_end_to_end() {
     // Runtime.callFunctionOn with arguments, and Browser.getBrowserContexts
     let (ctx_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 7,
@@ -113,7 +115,7 @@ async fn cdp_protocol_domains_end_to_end() {
 
     let (metrics_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 8,
@@ -127,7 +129,7 @@ async fn cdp_protocol_domains_end_to_end() {
 
     let (call_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 9,
@@ -145,7 +147,7 @@ async fn cdp_protocol_domains_end_to_end() {
     // Load form page via Page.setDocumentContent, focus input via DOM.focus, insertText via Input.insertText
     let _ = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 10,
@@ -157,7 +159,7 @@ async fn cdp_protocol_domains_end_to_end() {
     .await;
     let (q_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 11,
@@ -170,7 +172,7 @@ async fn cdp_protocol_domains_end_to_end() {
     let q_nid = q_resp.result.unwrap()["nodeId"].as_u64().unwrap();
     let _ = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 12,
@@ -182,7 +184,7 @@ async fn cdp_protocol_domains_end_to_end() {
     .await;
     let _ = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 13,
@@ -194,7 +196,7 @@ async fn cdp_protocol_domains_end_to_end() {
     .await;
     let (val_resp, _) = dispatch_cdp(
         &fleet,
-        &mut sessions,
+        &sessions,
         None,
         CdpRequest {
             id: 14,

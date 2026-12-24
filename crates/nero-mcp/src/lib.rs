@@ -81,7 +81,7 @@ pub async fn handle_mcp_request(fleet: &Arc<BrowserFleet>, req: McpRequest) -> O
             },
             "serverInfo": {
                 "name": "nero-browser",
-                "version": "0.1.0"
+                "version": "0.2.0"
             }
         })),
         "ping" => Ok(json!({})),

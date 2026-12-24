@@ -1,8 +1,12 @@
+use crate::events::StoredResponseBody;
 use nero_ax::{extract_page, AXTree, AgentSnapshot, PageExtract, SnapshotMode};
 use nero_core::{sym, BrowserProfile, NeroError, Result};
 use nero_dom::{parse_html, Document, NodeId, NodeKind};
-use nero_js::{ConsoleEntry, EvalResult, JsHostState, JsRuntime};
-use nero_layout::{render_png, render_svg, LayoutTree};
+use nero_js::{
+    ConsoleEntry, EvalResult, JsDialog, JsHostState, JsNetHandler, JsOptions, JsRuntime,
+    ScriptEntry,
+};
+use nero_layout::{render_pdf, render_png_with_options, render_svg, LayoutTree};
 use nero_net::{CookieJar, NetworkEntry};
 use nero_style::{query_selector, StyleEngine, StyleTree, Stylesheet};
 use serde::{Deserialize, Serialize};
@@ -10,9 +14,47 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use url::Url;
 
-const MAX_CONSOLE_ENTRIES: usize = 64;
-const MAX_NETWORK_ENTRIES: usize = 64;
+const MAX_CONSOLE_ENTRIES: usize = 128;
+const MAX_NETWORK_ENTRIES: usize = 128;
 const MAX_HISTORY_ENTRIES: usize = 32;
+const MAX_RESPONSE_BODIES: usize = 48;
+const MAX_RESPONSE_BODY_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct ResponseBodyCache {
+    pub map: HashMap<String, StoredResponseBody>,
+    pub order: VecDeque<String>,
+    pub total_bytes: usize,
+}
+
+impl ResponseBodyCache {
+    pub fn insert(&mut self, request_id: String, item: StoredResponseBody) {
+        let sz = item.body.len();
+        if sz > MAX_RESPONSE_BODY_TOTAL_BYTES / 2 {
+            return;
+        }
+        if let Some(prev) = self.map.remove(&request_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.body.len());
+        }
+        while (self.map.len() >= MAX_RESPONSE_BODIES
+            || self.total_bytes + sz > MAX_RESPONSE_BODY_TOTAL_BYTES)
+            && !self.order.is_empty()
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(ev) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(ev.body.len());
+                }
+            }
+        }
+        self.total_bytes += sz;
+        self.order.push_back(request_id.clone());
+        self.map.insert(request_id, item);
+    }
+
+    pub fn get(&self, request_id: &str) -> Option<&StoredResponseBody> {
+        self.map.get(request_id)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +194,10 @@ pub struct Tab {
     pub last_touched_seq: u64,
     pub escalated: bool,
     pub last_response_body: Option<String>,
+    pub response_bodies: Option<Box<ResponseBodyCache>>,
+    pub init_scripts: Vec<(String, String)>,
+    pub dialogs: Vec<JsDialog>,
+    pub child_frames: Vec<(String, String)>,
 }
 
 impl Tab {
@@ -184,6 +230,10 @@ impl Tab {
             last_touched_seq: seq,
             escalated: false,
             last_response_body: None,
+            response_bodies: None,
+            init_scripts: Vec::new(),
+            dialogs: Vec::new(),
+            child_frames: Vec::new(),
         }
     }
 
@@ -240,7 +290,8 @@ impl Tab {
             + self.session_storage.len() * 64
             + self.console_log.len() * 96
             + self.network_log.len() * 256
-            + self.last_response_body.as_ref().map(|b| b.capacity()).unwrap_or(0);
+            + self.last_response_body.as_ref().map(|b| b.capacity()).unwrap_or(0)
+            + self.response_bodies.as_ref().map(|c| c.total_bytes).unwrap_or(0);
 
         let payload_bytes = match &self.payload {
             TabPayload::Hot(h) => {
@@ -274,58 +325,46 @@ impl Tab {
         self.url = url.clone();
         self.title = doc.title();
 
-        // Execute safe inline scripts (if enabled) while keeping 0 idle JS heap afterwards
+        // Execute safe inline scripts in one shared QuickJS-NG session while keeping 0 idle JS RAM
         if run_inline_scripts {
-            let scripts: Vec<String> = doc
-                .descendants(doc.root())
-                .filter(|&id| {
-                    let n = doc.node(id);
-                    n.kind == NodeKind::Element
-                        && n.tag == sym::SCRIPT
-                        && !doc.has_attr(id, sym::SRC)
-                        && doc
-                            .get_attr(id, sym::TYPE)
-                            .map(|t| {
-                                t.is_empty()
-                                    || t.contains("javascript")
-                                    || t.eq_ignore_ascii_case("module")
-                            })
-                            .unwrap_or(true)
-                })
-                .map(|id| doc.text_content(id))
-                .filter(|s| !s.trim().is_empty() && s.len() <= 32_768)
-                .collect();
-
-            if !scripts.is_empty() {
+            let scripts: Vec<ScriptEntry> = collect_inline_scripts(&doc);
+            let init: Vec<String> = self.init_scripts.iter().map(|(_, s)| s.clone()).collect();
+            if !scripts.is_empty() || !init.is_empty() {
                 let cookies_hdr = Url::parse(&self.url)
                     .map(|u| cookies.cookie_header_for(&u, false))
                     .unwrap_or_default();
-                let mut collected_console = Vec::new();
-                let collected_cookies;
-                {
-                    let mut url_copy = self.url.clone();
-                    let mut host = JsHostState {
-                        doc: &mut doc,
-                        url: &mut url_copy,
-                        profile,
-                        local_storage: &mut self.local_storage,
-                        session_storage: &mut self.session_storage,
-                        cookies_header: cookies_hdr,
-                        set_cookies: Vec::new(),
-                        console: Vec::new(),
-                        navigated_to: None,
-                    };
-                    for script in &scripts {
-                        let res = JsRuntime::evaluate(&mut host, script);
-                        collected_console.extend(res.console);
-                    }
-                    collected_cookies = host.set_cookies;
-                }
-                for c in collected_console {
+                let mut host = JsHostState {
+                    doc: &mut doc,
+                    url: &mut self.url,
+                    profile,
+                    local_storage: &mut self.local_storage,
+                    session_storage: &mut self.session_storage,
+                    cookies_header: cookies_hdr,
+                    set_cookies: Vec::new(),
+                    console: Vec::new(),
+                    navigated_to: None,
+                    dialogs: Vec::new(),
+                    external_sheets: external_sheets.clone(),
+                    net_handler: None,
+                    options: JsOptions::default(),
+                    scroll_x: self.scroll_x,
+                    scroll_y: self.scroll_y,
+                    history_urls: self.history.iter().map(|h| h.url.clone()).collect(),
+                    history_index: self.history_index,
+                };
+                let report = JsRuntime::run_scripts(&mut host, &init, &scripts, true);
+                let set_cookies = std::mem::take(&mut host.set_cookies);
+                let sx = host.scroll_x;
+                let sy = host.scroll_y;
+                drop(host);
+                self.scroll_x = sx;
+                self.scroll_y = sy;
+                for c in report.console {
                     self.push_console(c);
                 }
+                self.dialogs.extend(report.dialogs);
                 if let Ok(parsed_url) = Url::parse(&self.url) {
-                    for sc in &collected_cookies {
+                    for sc in &set_cookies {
                         cookies.parse_set_cookie(&parsed_url, sc);
                     }
                 }
@@ -354,6 +393,47 @@ impl Tab {
             }
             self.history_index = self.history.len().saturating_sub(1);
         }
+    }
+
+    pub fn push_response_body(&mut self, request_id: String, body: StoredResponseBody) {
+        self.response_bodies
+            .get_or_insert_with(|| Box::new(ResponseBodyCache::default()))
+            .insert(request_id, body);
+    }
+
+    pub fn get_response_body(&self, request_id: &str) -> Option<&StoredResponseBody> {
+        self.response_bodies.as_ref()?.get(request_id)
+    }
+
+    pub fn push_history_entry(&mut self, url: String) {
+        self.history.truncate(self.history_index + 1);
+        let hid = self.next_history_id;
+        self.next_history_id += 1;
+        self.history.push(HistoryEntry {
+            id: hid,
+            url,
+            title: self.title.clone(),
+        });
+        if self.history.len() > MAX_HISTORY_ENTRIES {
+            self.history.remove(0);
+        }
+        self.history_index = self.history.len().saturating_sub(1);
+    }
+
+    pub fn external_sheets_cloned(&self) -> Vec<Arc<Stylesheet>> {
+        match &self.payload {
+            TabPayload::Hot(h) => h.external_sheets.clone(),
+            TabPayload::Warm(w) => w.external_sheets.clone(),
+            TabPayload::Frozen { external_sheets, .. } => external_sheets.clone(),
+        }
+    }
+
+    pub fn replace_loaded_doc(&mut self, doc: Document, external_sheets: Vec<Arc<Stylesheet>>) {
+        self.title = doc.title();
+        self.payload = TabPayload::Warm(Box::new(WarmPayload {
+            doc,
+            external_sheets,
+        }));
     }
 
     pub fn push_console(&mut self, entry: ConsoleEntry) {
@@ -394,6 +474,7 @@ impl Tab {
                     external_sheets,
                 }));
                 self.last_response_body = None;
+                self.response_bodies = None;
                 true
             }
             other => {
@@ -426,6 +507,7 @@ impl Tab {
         let node_count = doc.node_count();
         let compressed = doc.to_frozen_bytes().into_boxed_slice();
         self.last_response_body = None;
+        self.response_bodies = None;
         self.payload = TabPayload::Frozen {
             compressed_dom: compressed,
             raw_dom_bytes,
@@ -573,11 +655,34 @@ impl Tab {
     }
 
     pub fn screenshot_png(&mut self, profile: &BrowserProfile) -> Result<Vec<u8>> {
+        self.screenshot_png_opts(profile, false)
+    }
+
+    pub fn screenshot_png_opts(
+        &mut self,
+        profile: &BrowserProfile,
+        full_page: bool,
+    ) -> Result<Vec<u8>> {
         self.ensure_hot(profile)?;
+        let scroll_y = self.scroll_y;
         let TabPayload::Hot(h) = &self.payload else {
             unreachable!()
         };
-        Ok(render_png(&h.doc, &h.styles, &h.layout, &h.ax.node_to_ref))
+        Ok(render_png_with_options(
+            &h.doc,
+            &h.styles,
+            &h.layout,
+            &h.ax.node_to_ref,
+            scroll_y,
+            full_page,
+        ))
+    }
+
+    pub fn render_pdf(&mut self) -> Result<Vec<u8>> {
+        let title = self.title.clone();
+        let url = self.url.clone();
+        let doc = self.doc_ref()?;
+        Ok(render_pdf(doc, &title, &url))
     }
 
     pub fn screenshot_svg(&mut self, profile: &BrowserProfile) -> Result<String> {
@@ -594,6 +699,17 @@ impl Tab {
         default_profile: &BrowserProfile,
         cookies: &CookieJar,
     ) -> Result<EvalResult> {
+        self.eval_js_with_opts(expression, default_profile, cookies, JsOptions::default(), None)
+    }
+
+    pub fn eval_js_with_opts(
+        &mut self,
+        expression: &str,
+        default_profile: &BrowserProfile,
+        cookies: &CookieJar,
+        options: JsOptions,
+        net_handler: Option<Arc<dyn JsNetHandler>>,
+    ) -> Result<EvalResult> {
         let profile = self
             .profile_override
             .clone()
@@ -601,6 +717,11 @@ impl Tab {
         let cookies_hdr = Url::parse(&self.url)
             .map(|u| cookies.cookie_header_for(&u, false))
             .unwrap_or_default();
+        let init_scripts: Vec<String> = self.init_scripts.iter().map(|(_, s)| s.clone()).collect();
+        let history_urls: Vec<String> = self.history.iter().map(|h| h.url.clone()).collect();
+        let history_index = self.history_index;
+        let scroll_x = self.scroll_x;
+        let scroll_y = self.scroll_y;
 
         self.thaw_to_warm()?;
         self.demote_to_warm();
@@ -608,9 +729,10 @@ impl Tab {
             unreachable!()
         };
         let doc = &mut w.doc;
+        let external_sheets = w.external_sheets.clone();
 
         let mut url_copy = self.url.clone();
-        let (res, new_cookies, new_title) = {
+        let (res, new_cookies, new_title, sx, sy) = {
             let mut host = JsHostState {
                 doc,
                 url: &mut url_copy,
@@ -621,15 +743,25 @@ impl Tab {
                 set_cookies: Vec::new(),
                 console: Vec::new(),
                 navigated_to: None,
+                dialogs: Vec::new(),
+                external_sheets,
+                net_handler,
+                options,
+                scroll_x,
+                scroll_y,
+                history_urls,
+                history_index,
             };
-            let res = JsRuntime::evaluate(&mut host, expression);
+            let res = JsRuntime::evaluate_with_init(&mut host, &init_scripts, expression);
             let new_cookies = host.set_cookies;
             let new_title = host.doc.title();
-            (res, new_cookies, new_title)
+            (res, new_cookies, new_title, host.scroll_x, host.scroll_y)
         };
 
         self.url = url_copy;
         self.title = new_title;
+        self.scroll_x = sx;
+        self.scroll_y = sy;
         if let Ok(u) = Url::parse(&self.url) {
             for sc in &new_cookies {
                 cookies.parse_set_cookie(&u, sc);
@@ -638,6 +770,7 @@ impl Tab {
         for c in &res.console {
             self.push_console(c.clone());
         }
+        self.dialogs.extend(res.dialogs.clone());
         Ok(res)
     }
 
@@ -1040,5 +1173,39 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+pub fn collect_inline_scripts(doc: &Document) -> Vec<ScriptEntry> {
+    doc.descendants(doc.root())
+        .filter(|&id| {
+            let n = doc.node(id);
+            n.kind == NodeKind::Element
+                && n.tag == sym::SCRIPT
+                && !doc.has_attr(id, sym::SRC)
+                && is_js_script_type(doc.get_attr(id, sym::TYPE))
+        })
+        .enumerate()
+        .filter_map(|(idx, id)| {
+            let src = doc.text_content(id);
+            if src.trim().is_empty() || src.len() > 256 * 1024 {
+                None
+            } else {
+                Some(ScriptEntry {
+                    source: src,
+                    origin: format!("inline-script#{idx}"),
+                })
+            }
+        })
+        .collect()
+}
+
+pub fn is_js_script_type(ty: Option<&str>) -> bool {
+    match ty {
+        None | Some("") => true,
+        Some(t) => {
+            let low = t.trim().to_ascii_lowercase();
+            low.contains("javascript") || low == "text/ecmascript" || low == "module"
+        }
     }
 }

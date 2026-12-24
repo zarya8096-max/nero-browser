@@ -1,5 +1,8 @@
 use crate::bridge::ChromiumBridge;
-use crate::tab::{ActionResult, AgentAction, HistoryEntry, Tab, TabInfo, TabPayload, TabTier};
+use crate::events::{BrowserEvent, FetchInterceptorHub, StoredResponseBody};
+use crate::tab::{
+    is_js_script_type, ActionResult, AgentAction, HistoryEntry, Tab, TabInfo, TabPayload, TabTier,
+};
 use nero_ax::{
     detect_access_gate, extract_article, extract_page_images, AXNode, AgentSnapshot, Article,
     GateReport, PageExtract, PageImage, SnapshotMode,
@@ -7,21 +10,25 @@ use nero_ax::{
 use nero_core::{
     BrowserProfile, MemoryBudget, MemoryPressure, MemoryReport, NeroError, Result, SystemMemory,
 };
-use nero_dom::{parse_html, NodeId};
-use nero_js::{ConsoleEntry, EvalResult};
+use nero_dom::{parse_html, NodeId, NodeKind};
+use nero_js::{
+    ConsoleEntry, EvalResult, JsHostState, JsNetHandler, JsNetRequest, JsNetResponse, JsOptions,
+    JsRuntime, ScriptEntry,
+};
 use nero_layout::BoxModel;
 use nero_net::{
     fetch_image_for_view, search_web, search_web_images, BoundedImageCache, Cookie, CookieJar,
-    FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, ResourceRule, ViewedImage,
-    WebSearchResult,
+    FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, ProxyConfig, ResourceRule,
+    ResourceType, SecurityPolicy, ViewedImage, WebSearchResult,
 };
-use nero_style::{query_selector, query_selector_all, SharedStylesheetCache};
+use nero_style::{query_selector, query_selector_all, SharedStylesheetCache, Stylesheet};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, Semaphore};
+use url::Url;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +56,13 @@ pub struct FleetConfig {
     pub budget: MemoryBudget,
     pub default_profile: BrowserProfile,
     pub run_inline_scripts: bool,
+    pub load_external_resources: bool,
+    pub max_external_scripts: usize,
+    pub max_external_stylesheets: usize,
+    pub max_iframes: usize,
+    pub js_options: JsOptions,
+    pub security_policy: SecurityPolicy,
+    pub proxy_url: Option<String>,
     pub chromium_bridge_ws: Option<String>,
 }
 
@@ -58,6 +72,13 @@ impl Default for FleetConfig {
             budget: MemoryBudget::default(),
             default_profile: BrowserProfile::default(),
             run_inline_scripts: true,
+            load_external_resources: true,
+            max_external_scripts: 24,
+            max_external_stylesheets: 16,
+            max_iframes: 4,
+            js_options: JsOptions::default(),
+            security_policy: SecurityPolicy::default(),
+            proxy_url: None,
             chromium_bridge_ws: None,
         }
     }
@@ -100,6 +121,8 @@ pub struct BrowserFleet {
     pub http: Arc<HttpClient>,
     pub image_cache: Arc<BoundedImageCache>,
     pub bridge: Option<Arc<ChromiumBridge>>,
+    pub events: broadcast::Sender<BrowserEvent>,
+    pub fetch_hub: Arc<FetchInterceptorHub>,
     contexts: RwLock<HashMap<String, Arc<BrowserContext>>>,
     tabs: RwLock<HashMap<String, Arc<Mutex<Tab>>>>,
     clock: AtomicU64,
@@ -120,16 +143,41 @@ impl BrowserFleet {
             .as_ref()
             .map(|ws| Arc::new(ChromiumBridge::new(ws.clone())));
 
+        let (events, _) = broadcast::channel(512);
+        let fetch_hub = Arc::new(FetchInterceptorHub::new(events.clone()));
+        let http = Arc::new(HttpClient::new());
+        http.set_security_policy(config.security_policy.clone());
+        if let Some(p) = config.proxy_url.as_deref() {
+            if let Ok(parsed) = ProxyConfig::parse(p) {
+                http.set_proxy(Some(parsed));
+            }
+        }
+        http.set_interceptor(Some(Arc::clone(&fetch_hub) as Arc<dyn nero_net::RequestInterceptor>));
+
         Arc::new(Self {
             config: RwLock::new(config),
-            http: Arc::new(HttpClient::new()),
+            http,
             image_cache: Arc::new(BoundedImageCache::default()),
             bridge,
+            events,
+            fetch_hub,
             contexts: RwLock::new(contexts),
             tabs: RwLock::new(HashMap::with_capacity(2048)),
             clock: AtomicU64::new(1),
             req_counter: AtomicU64::new(1),
         })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<BrowserEvent> {
+        self.events.subscribe()
+    }
+
+    fn next_req_id(&self) -> String {
+        format!("req-{}", self.req_counter.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn emit(&self, ev: BrowserEvent) {
+        let _ = self.events.send(ev);
     }
 
     #[inline]
@@ -193,8 +241,13 @@ impl BrowserFleet {
         let _ = self.get_context(&ctx_id)?;
         let tab_id = format!("tab-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let seq = self.tick_seq();
-        let tab = Arc::new(Mutex::new(Tab::new(tab_id.clone(), ctx_id, seq)));
+        let tab = Arc::new(Mutex::new(Tab::new(tab_id.clone(), ctx_id.clone(), seq)));
         self.tabs.write().insert(tab_id.clone(), Arc::clone(&tab));
+        self.emit(BrowserEvent::TargetCreated {
+            tab_id: tab_id.clone(),
+            url: url.unwrap_or("about:blank").into(),
+            context_id: ctx_id,
+        });
 
         if let Some(u) = url {
             if !u.is_empty() && u != "about:blank" {
@@ -272,6 +325,9 @@ impl BrowserFleet {
             .write()
             .remove(tab_id)
             .ok_or_else(|| NeroError::TabNotFound(tab_id.to_string()))?;
+        self.emit(BrowserEvent::TargetDestroyed {
+            tab_id: tab_id.to_string(),
+        });
         Ok(())
     }
 
@@ -307,12 +363,13 @@ impl BrowserFleet {
     ) -> Result<TabInfo> {
         let req_method = req.method.clone();
         let tab_arc = self.get_tab(tab_id)?;
-        let (ctx_id, tab_extra, profile_override) = {
+        let (ctx_id, tab_extra, profile_override, init_scripts) = {
             let t = tab_arc.lock();
             (
                 t.context_id.clone(),
                 t.extra_headers.clone(),
                 t.profile_override.clone(),
+                t.init_scripts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
             )
         };
         let ctx = self.get_context(&ctx_id)?;
@@ -320,16 +377,38 @@ impl BrowserFleet {
         let mut headers = ctx.extra_headers.read().clone();
         headers.extend(tab_extra);
 
-        let mut resp = self
-            .http
-            .fetch(&req, &profile, &ctx.cookies, &headers)
-            .await?;
+        self.emit(BrowserEvent::PageFrameStartedLoading {
+            tab_id: tab_id.to_string(),
+        });
+
+        let doc_req_id = self.next_req_id();
+        self.emit(BrowserEvent::NetworkRequestWillBeSent {
+            tab_id: tab_id.to_string(),
+            request_id: doc_req_id.clone(),
+            url: req.url.clone(),
+            method: req_method.clone(),
+            headers: req.headers.iter().cloned().collect(),
+            resource_type: ResourceType::Document.as_cdp_str().into(),
+        });
+
+        let mut resp = match self.http.fetch(&req, &profile, &ctx.cookies, &headers).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.emit(BrowserEvent::NetworkLoadingFailed {
+                    tab_id: tab_id.to_string(),
+                    request_id: doc_req_id,
+                    error_text: e.to_string(),
+                    resource_type: ResourceType::Document.as_cdp_str().into(),
+                });
+                return Err(e);
+            }
+        };
 
         // Follow instant `<meta http-equiv="refresh" content="0;url=...">` redirects like Chromium
         for _ in 0..3 {
             let html_probe = resp.text();
             if let Some(next_href) = detect_meta_refresh(&html_probe) {
-                if let Ok(base) = url::Url::parse(&resp.final_url) {
+                if let Ok(base) = Url::parse(&resp.final_url) {
                     if let Ok(resolved) = base.join(&next_href) {
                         if resolved.as_str() != resp.final_url {
                             let next_req = FetchRequest::get(resolved.as_str());
@@ -348,10 +427,27 @@ impl BrowserFleet {
             break;
         }
 
+        let resp_hdr_map: HashMap<String, String> = resp.headers.iter().cloned().collect();
+        self.emit(BrowserEvent::NetworkResponseReceived {
+            tab_id: tab_id.to_string(),
+            request_id: doc_req_id.clone(),
+            url: resp.final_url.clone(),
+            status: resp.status,
+            mime_type: resp.content_type.clone(),
+            protocol: resp.protocol.clone(),
+            remote_ip: resp.remote_ip.clone(),
+            headers: resp_hdr_map.clone(),
+            resource_type: ResourceType::Document.as_cdp_str().into(),
+        });
+        self.emit(BrowserEvent::NetworkLoadingFinished {
+            tab_id: tab_id.to_string(),
+            request_id: doc_req_id.clone(),
+            encoded_bytes: resp.body.len(),
+        });
+
         let html = resp.text();
-        let req_id = format!("req-{}", self.req_counter.fetch_add(1, Ordering::Relaxed));
         let net_entry = NetworkEntry {
-            request_id: req_id,
+            request_id: doc_req_id.clone(),
             url: resp.final_url.clone(),
             method: req_method,
             status: resp.status,
@@ -359,35 +455,446 @@ impl BrowserFleet {
             timing_ms: resp.timing_ms,
             encoded_bytes: resp.body.len(),
             from_cache: resp.from_cache,
+            resource_type: ResourceType::Document.as_cdp_str().into(),
+            protocol: resp.protocol.clone(),
+            remote_ip: resp.remote_ip.clone(),
             headers: HashMap::new(),
-            response_headers: resp.headers.into_iter().collect(),
+            response_headers: resp_hdr_map,
         };
 
-        let run_js = self.config.read().run_inline_scripts;
+        let cfg = self.config.read().clone();
+        let base_url = Url::parse(&resp.final_url).ok();
+
+        // Parse document WITHOUT running inline scripts yet so external CSS + external JS load first
+        let mut doc = parse_html(&html);
+        doc.shrink_to_fit();
+
+        let mut external_sheets: Vec<Arc<Stylesheet>> = Vec::new();
+        let mut sub_net_entries: Vec<(NetworkEntry, StoredResponseBody)> = Vec::new();
+        let mut ordered_scripts: Vec<ScriptEntry> = Vec::new();
+        let mut child_frames: Vec<(String, String)> = Vec::new();
+
+        if cfg.load_external_resources {
+            if let Some(ref base) = base_url {
+                // 1. Collect inline `<style>` @imports + `<link rel="stylesheet" href="...">`
+                let mut css_urls: Vec<String> = Vec::new();
+                for id in doc.descendants(doc.root()) {
+                    let n = doc.node(id);
+                    if n.kind != NodeKind::Element {
+                        continue;
+                    }
+                    if n.tag == nero_core::sym::LINK {
+                        let rel = doc.get_attr_str(id, "rel").unwrap_or("").to_ascii_lowercase();
+                        if rel.split_ascii_whitespace().any(|t| t == "stylesheet") {
+                            if let Some(href) = doc.get_attr(id, nero_core::sym::HREF) {
+                                if let Ok(abs) = base.join(href) {
+                                    if matches!(abs.scheme(), "http" | "https")
+                                        && !css_urls.contains(&abs.to_string())
+                                    {
+                                        css_urls.push(abs.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if n.tag == nero_core::sym::STYLE {
+                        let inline_css = doc.text_content(id);
+                        let parsed = Stylesheet::parse(&inline_css);
+                        for imp in parsed.imports {
+                            if let Ok(abs) = base.join(&imp) {
+                                if matches!(abs.scheme(), "http" | "https")
+                                    && !css_urls.contains(&abs.to_string())
+                                {
+                                    css_urls.push(abs.to_string());
+                                }
+                            }
+                        }
+                    } else if n.tag == nero_core::sym::IFRAME && child_frames.len() < cfg.max_iframes {
+                        if let Some(src) = doc.get_attr(id, nero_core::sym::SRC) {
+                            if let Ok(abs) = base.join(src) {
+                                if matches!(abs.scheme(), "http" | "https") {
+                                    child_frames.push((
+                                        format!("frame-{}", child_frames.len() + 1),
+                                        abs.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                css_urls.truncate(cfg.max_external_stylesheets);
+
+                // Fetch stylesheets concurrently
+                if !css_urls.is_empty() {
+                    let fetched_css = self
+                        .fetch_subresources(
+                            tab_id,
+                            css_urls,
+                            ResourceType::Stylesheet,
+                            &profile,
+                            &ctx.cookies,
+                            &headers,
+                        )
+                        .await;
+                    for (entry, body, text) in fetched_css {
+                        let sheet = SharedStylesheetCache::global().get_or_parse(&text);
+                        external_sheets.push(sheet);
+                        sub_net_entries.push((entry, body));
+                    }
+                }
+
+                // 2. Collect `<script>` tags in document order (normal inline/external, then `defer`)
+                if cfg.run_inline_scripts {
+                    #[derive(Clone)]
+                    enum ScriptSlot {
+                        Inline(String, String),
+                        External(String),
+                    }
+                    let mut normal_slots: Vec<ScriptSlot> = Vec::new();
+                    let mut defer_slots: Vec<ScriptSlot> = Vec::new();
+                    let mut ext_urls: Vec<String> = Vec::new();
+                    let mut inline_idx = 0usize;
+
+                    for id in doc.descendants(doc.root()) {
+                        let n = doc.node(id);
+                        if n.kind != NodeKind::Element || n.tag != nero_core::sym::SCRIPT {
+                            continue;
+                        }
+                        if !is_js_script_type(doc.get_attr(id, nero_core::sym::TYPE)) {
+                            continue;
+                        }
+                        if let Some(src) = doc.get_attr(id, nero_core::sym::SRC) {
+                            if ext_urls.len() >= cfg.max_external_scripts {
+                                continue;
+                            }
+                            if let Ok(abs) = base.join(src) {
+                                if matches!(abs.scheme(), "http" | "https") {
+                                    let s = abs.to_string();
+                                    let is_defer = doc.has_attr(id, nero_core::intern_lower("defer"));
+                                    ext_urls.push(s.clone());
+                                    if is_defer {
+                                        defer_slots.push(ScriptSlot::External(s));
+                                    } else {
+                                        normal_slots.push(ScriptSlot::External(s));
+                                    }
+                                }
+                            }
+                        } else {
+                            let code = doc.text_content(id);
+                            if !code.trim().is_empty() && code.len() <= 256 * 1024 {
+                                normal_slots.push(ScriptSlot::Inline(
+                                    code,
+                                    format!("inline-script#{inline_idx}"),
+                                ));
+                                inline_idx += 1;
+                            }
+                        }
+                    }
+
+                    let mut ext_map: HashMap<String, String> = HashMap::new();
+                    if !ext_urls.is_empty() {
+                        let fetched_js = self
+                            .fetch_subresources(
+                                tab_id,
+                                ext_urls,
+                                ResourceType::Script,
+                                &profile,
+                                &ctx.cookies,
+                                &headers,
+                            )
+                            .await;
+                        for (entry, body, text) in fetched_js {
+                            if entry.status < 400 && text.len() <= 1024 * 1024 {
+                                ext_map.insert(entry.url.clone(), text);
+                            }
+                            sub_net_entries.push((entry, body));
+                        }
+                    }
+
+                    for slot in normal_slots.into_iter().chain(defer_slots) {
+                        match slot {
+                            ScriptSlot::Inline(code, origin) => {
+                                ordered_scripts.push(ScriptEntry { source: code, origin });
+                            }
+                            ScriptSlot::External(u) => {
+                                if let Some(code) = ext_map.get(&u) {
+                                    ordered_scripts.push(ScriptEntry {
+                                        source: code.clone(),
+                                        origin: u,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if cfg.run_inline_scripts {
+            ordered_scripts = crate::tab::collect_inline_scripts(&doc);
+        }
+
+        // 3. Execute init scripts + all ordered inline/external scripts + DOMContentLoaded + load
+        //    inside `spawn_blocking` with a live `FleetJsNetHandler` so `fetch()`/`XHR` work on
+        //    both `current_thread` and `multi_thread` Tokio runtimes!
+        let mut final_url = resp.final_url.clone();
+        let mut new_console = Vec::new();
+        let mut new_dialogs = Vec::new();
+        let mut new_exceptions = Vec::new();
+        let mut js_set_cookies = Vec::new();
+        let mut js_nav_entries = Vec::new();
+
+        let (mut ls, mut ss, history_urls, history_index, sx, sy) = {
+            let t = tab_arc.lock();
+            (
+                t.local_storage.clone(),
+                t.session_storage.clone(),
+                t.history.iter().map(|h| h.url.clone()).collect::<Vec<_>>(),
+                t.history_index,
+                t.scroll_x,
+                t.scroll_y,
+            )
+        };
+
+        let mut updated_sx = sx;
+        let mut updated_sy = sy;
+
+        if cfg.run_inline_scripts && (!ordered_scripts.is_empty() || !init_scripts.is_empty()) {
+            let cookies_hdr = Url::parse(&final_url)
+                .map(|u| ctx.cookies.cookie_header_for(&u, false))
+                .unwrap_or_default();
+            let net_log_buf: Arc<Mutex<Vec<(NetworkEntry, StoredResponseBody)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let handler = Arc::new(FleetJsNetHandler {
+                handle: tokio::runtime::Handle::current(),
+                http: Arc::clone(&self.http),
+                profile: profile.clone(),
+                cookies: Arc::clone(&ctx.cookies),
+                extra_headers: headers.clone(),
+                events: self.events.clone(),
+                tab_id: tab_id.to_string(),
+                req_counter: Arc::new(std::sync::atomic::AtomicU64::new(
+                    self.req_counter.fetch_add(100, Ordering::Relaxed),
+                )),
+                recorded: Arc::clone(&net_log_buf),
+            });
+            let sheets_for_js = external_sheets.clone();
+            let js_opts = cfg.js_options.clone();
+            let prof_for_js = profile.clone();
+            let run_res = tokio::task::spawn_blocking(move || {
+                let mut host = JsHostState {
+                    doc: &mut doc,
+                    url: &mut final_url,
+                    profile: &prof_for_js,
+                    local_storage: &mut ls,
+                    session_storage: &mut ss,
+                    cookies_header: cookies_hdr,
+                    set_cookies: Vec::new(),
+                    console: Vec::new(),
+                    navigated_to: None,
+                    dialogs: Vec::new(),
+                    external_sheets: sheets_for_js,
+                    net_handler: Some(handler),
+                    options: js_opts,
+                    scroll_x: sx,
+                    scroll_y: sy,
+                    history_urls,
+                    history_index,
+                };
+                let report = JsRuntime::run_scripts(&mut host, &init_scripts, &ordered_scripts, true);
+                let set_c = std::mem::take(&mut host.set_cookies);
+                let out_sx = host.scroll_x;
+                let out_sy = host.scroll_y;
+                (doc, final_url, ls, ss, set_c, out_sx, out_sy, report)
+            })
+            .await
+            .map_err(|e| NeroError::JavaScript(format!("js task join error: {e}")))?;
+
+            doc = run_res.0;
+            final_url = run_res.1;
+            ls = run_res.2;
+            ss = run_res.3;
+            js_set_cookies = run_res.4;
+            updated_sx = run_res.5;
+            updated_sy = run_res.6;
+            let report = run_res.7;
+            new_console = report.console;
+            new_dialogs = report.dialogs;
+            new_exceptions = report.exceptions;
+            js_nav_entries = std::mem::take(&mut *net_log_buf.lock());
+        }
+
+        if let Ok(parsed_url) = Url::parse(&final_url) {
+            for sc in &js_set_cookies {
+                ctx.cookies.parse_set_cookie(&parsed_url, sc);
+            }
+        }
+
+        let loader_id = format!("loader-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let seq = self.tick_seq();
+        let doc_body_stored = StoredResponseBody::from_bytes(resp.body.clone(), resp.content_type.clone());
         let info = {
             let mut t = tab_arc.lock();
             t.last_touched_seq = seq;
+            t.url = final_url.clone();
+            t.local_storage = ls;
+            t.session_storage = ss;
+            t.scroll_x = updated_sx;
+            t.scroll_y = updated_sy;
+            t.child_frames = child_frames;
             t.push_network(net_entry);
-            t.load_html(
-                resp.final_url,
-                &html,
-                Vec::new(),
-                push_history,
-                run_js,
-                &profile,
-                &ctx.cookies,
-            );
+            t.push_response_body(doc_req_id, doc_body_stored);
+            for (ne, sb) in sub_net_entries.into_iter().chain(js_nav_entries) {
+                let rid = ne.request_id.clone();
+                t.push_network(ne);
+                t.push_response_body(rid, sb);
+            }
+            for c in &new_console {
+                t.push_console(c.clone());
+            }
+            t.dialogs.extend(new_dialogs.clone());
+            t.replace_loaded_doc(doc, external_sheets);
             t.last_response_body = if html.len() <= 256 * 1024 {
                 Some(html)
             } else {
                 None
             };
+            if push_history {
+                t.push_history_entry(final_url.clone());
+            }
             t.info()
         };
 
+        for c in new_console {
+            self.emit(BrowserEvent::RuntimeConsoleApiCalled {
+                tab_id: tab_id.to_string(),
+                level: c.level,
+                text: c.text,
+                timestamp_ms: c.timestamp_ms,
+            });
+        }
+        for ex in new_exceptions {
+            self.emit(BrowserEvent::RuntimeExceptionThrown {
+                tab_id: tab_id.to_string(),
+                text: ex,
+            });
+        }
+        for d in new_dialogs {
+            self.emit(BrowserEvent::PageDialogOpening {
+                tab_id: tab_id.to_string(),
+                kind: d.kind,
+                message: d.message,
+                default_prompt: d.default_prompt,
+            });
+        }
+        self.emit(BrowserEvent::PageFrameNavigated {
+            tab_id: tab_id.to_string(),
+            url: final_url,
+            loader_id,
+        });
+        self.emit(BrowserEvent::PageDomContentEventFired {
+            tab_id: tab_id.to_string(),
+        });
+        self.emit(BrowserEvent::PageLoadEventFired {
+            tab_id: tab_id.to_string(),
+        });
+        self.emit(BrowserEvent::PageFrameStoppedLoading {
+            tab_id: tab_id.to_string(),
+        });
+
         self.enforce_memory_budget();
         Ok(info)
+    }
+
+    async fn fetch_subresources(
+        &self,
+        tab_id: &str,
+        urls: Vec<String>,
+        rtype: ResourceType,
+        profile: &BrowserProfile,
+        cookies: &Arc<CookieJar>,
+        extra_headers: &[(String, String)],
+    ) -> Vec<(NetworkEntry, StoredResponseBody, String)> {
+        let sem = Arc::new(Semaphore::new(6));
+        let mut handles = Vec::with_capacity(urls.len());
+        for url in urls {
+            let permit = Arc::clone(&sem);
+            let http = Arc::clone(&self.http);
+            let profile = profile.clone();
+            let cookies = Arc::clone(cookies);
+            let hdrs = extra_headers.to_vec();
+            let req_id = self.next_req_id();
+            let events = self.events.clone();
+            let tid = tab_id.to_string();
+            handles.push(tokio::spawn(async move {
+                let _p = permit.acquire_owned().await;
+                let _ = events.send(BrowserEvent::NetworkRequestWillBeSent {
+                    tab_id: tid.clone(),
+                    request_id: req_id.clone(),
+                    url: url.clone(),
+                    method: "GET".into(),
+                    headers: HashMap::new(),
+                    resource_type: rtype.as_cdp_str().into(),
+                });
+                let mut req = FetchRequest::get(&url).with_type(rtype);
+                req.use_cache = true;
+                req.timeout = std::time::Duration::from_secs(10);
+                match http.fetch(&req, &profile, &cookies, &hdrs).await {
+                    Ok(resp) => {
+                        let resp_map: HashMap<String, String> =
+                            resp.headers.iter().cloned().collect();
+                        let _ = events.send(BrowserEvent::NetworkResponseReceived {
+                            tab_id: tid.clone(),
+                            request_id: req_id.clone(),
+                            url: resp.final_url.clone(),
+                            status: resp.status,
+                            mime_type: resp.content_type.clone(),
+                            protocol: resp.protocol.clone(),
+                            remote_ip: resp.remote_ip.clone(),
+                            headers: resp_map.clone(),
+                            resource_type: rtype.as_cdp_str().into(),
+                        });
+                        let _ = events.send(BrowserEvent::NetworkLoadingFinished {
+                            tab_id: tid,
+                            request_id: req_id.clone(),
+                            encoded_bytes: resp.body.len(),
+                        });
+                        let text = resp.text();
+                        let entry = NetworkEntry {
+                            request_id: req_id,
+                            url: resp.final_url,
+                            method: "GET".into(),
+                            status: resp.status,
+                            mime_type: resp.content_type.clone(),
+                            timing_ms: resp.timing_ms,
+                            encoded_bytes: resp.body.len(),
+                            from_cache: resp.from_cache,
+                            resource_type: rtype.as_cdp_str().into(),
+                            protocol: resp.protocol,
+                            remote_ip: resp.remote_ip,
+                            headers: HashMap::new(),
+                            response_headers: resp_map,
+                        };
+                        let stored =
+                            StoredResponseBody::from_bytes(resp.body, resp.content_type);
+                        Some((entry, stored, text))
+                    }
+                    Err(e) => {
+                        let _ = events.send(BrowserEvent::NetworkLoadingFailed {
+                            tab_id: tid,
+                            request_id: req_id,
+                            error_text: e.to_string(),
+                            resource_type: rtype.as_cdp_str().into(),
+                        });
+                        None
+                    }
+                }
+            }));
+        }
+        let mut out = Vec::new();
+        for h in handles {
+            if let Ok(Some(item)) = h.await {
+                out.push(item);
+            }
+        }
+        out
     }
 
     pub fn set_document_content(&self, tab_id: &str, html: &str) -> Result<TabInfo> {
@@ -720,10 +1227,143 @@ impl BrowserFleet {
         let ctx_id = tab_arc.lock().context_id.clone();
         let ctx = self.get_context(&ctx_id)?;
         let profile = ctx.profile.read().clone();
+        let opts = self.config.read().js_options.clone();
         let seq = self.tick_seq();
         let mut t = tab_arc.lock();
         t.last_touched_seq = seq;
-        t.eval_js(expression, &profile, &ctx.cookies)
+        t.eval_js_with_opts(expression, &profile, &ctx.cookies, opts, None)
+    }
+
+    /// Async JS evaluation supporting live `fetch()` / `XMLHttpRequest` and `awaitPromise`.
+    pub async fn eval_js_async(
+        &self,
+        tab_id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<EvalResult> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let (ctx_id, tab_extra, profile_override, init_scripts, cookies_url, mut doc, mut ls, mut ss, sheets, history_urls, history_index, sx, sy) = {
+            let mut t = tab_arc.lock();
+            t.thaw_to_warm()?;
+            t.demote_to_warm();
+            let doc = std::mem::take(t.doc_mut()?);
+            let sheets = t.external_sheets_cloned();
+            (
+                t.context_id.clone(),
+                t.extra_headers.clone(),
+                t.profile_override.clone(),
+                t.init_scripts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+                t.url.clone(),
+                doc,
+                t.local_storage.clone(),
+                t.session_storage.clone(),
+                sheets,
+                t.history.iter().map(|h| h.url.clone()).collect::<Vec<_>>(),
+                t.history_index,
+                t.scroll_x,
+                t.scroll_y,
+            )
+        };
+        let ctx = self.get_context(&ctx_id)?;
+        let profile = profile_override.unwrap_or_else(|| ctx.profile.read().clone());
+        let mut headers = ctx.extra_headers.read().clone();
+        headers.extend(tab_extra);
+        let cookies_hdr = Url::parse(&cookies_url)
+            .map(|u| ctx.cookies.cookie_header_for(&u, false))
+            .unwrap_or_default();
+        let mut js_opts = self.config.read().js_options.clone();
+        js_opts.await_promise = await_promise;
+
+        let net_log_buf: Arc<Mutex<Vec<(NetworkEntry, StoredResponseBody)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(FleetJsNetHandler {
+            handle: tokio::runtime::Handle::current(),
+            http: Arc::clone(&self.http),
+            profile: profile.clone(),
+            cookies: Arc::clone(&ctx.cookies),
+            extra_headers: headers,
+            events: self.events.clone(),
+            tab_id: tab_id.to_string(),
+            req_counter: Arc::new(std::sync::atomic::AtomicU64::new(
+                self.req_counter.fetch_add(100, Ordering::Relaxed),
+            )),
+            recorded: Arc::clone(&net_log_buf),
+        });
+
+        let expr = expression.to_string();
+        let prof_for_js = profile.clone();
+        let mut url_copy = cookies_url;
+        let run = tokio::task::spawn_blocking(move || {
+            let mut host = JsHostState {
+                doc: &mut doc,
+                url: &mut url_copy,
+                profile: &prof_for_js,
+                local_storage: &mut ls,
+                session_storage: &mut ss,
+                cookies_header: cookies_hdr,
+                set_cookies: Vec::new(),
+                console: Vec::new(),
+                navigated_to: None,
+                dialogs: Vec::new(),
+                external_sheets: sheets.clone(),
+                net_handler: Some(handler),
+                options: js_opts,
+                scroll_x: sx,
+                scroll_y: sy,
+                history_urls,
+                history_index,
+            };
+            let res = JsRuntime::evaluate_with_init(&mut host, &init_scripts, &expr);
+            let set_c = std::mem::take(&mut host.set_cookies);
+            let out_sx = host.scroll_x;
+            let out_sy = host.scroll_y;
+            (doc, url_copy, ls, ss, sheets, set_c, out_sx, out_sy, res)
+        })
+        .await
+        .map_err(|e| NeroError::JavaScript(format!("js eval task join error: {e}")))?;
+
+        let (doc, new_url, ls, ss, sheets, set_c, out_sx, out_sy, res) = run;
+        if let Ok(u) = Url::parse(&new_url) {
+            for sc in &set_c {
+                ctx.cookies.parse_set_cookie(&u, sc);
+            }
+        }
+        let seq = self.tick_seq();
+        let recorded = std::mem::take(&mut *net_log_buf.lock());
+        {
+            let mut t = tab_arc.lock();
+            t.last_touched_seq = seq;
+            t.url = new_url;
+            t.local_storage = ls;
+            t.session_storage = ss;
+            t.scroll_x = out_sx;
+            t.scroll_y = out_sy;
+            t.replace_loaded_doc(doc, sheets);
+            for (ne, sb) in recorded {
+                let rid = ne.request_id.clone();
+                t.push_network(ne);
+                t.push_response_body(rid, sb);
+            }
+            for c in &res.console {
+                t.push_console(c.clone());
+            }
+            t.dialogs.extend(res.dialogs.clone());
+        }
+        for c in &res.console {
+            self.emit(BrowserEvent::RuntimeConsoleApiCalled {
+                tab_id: tab_id.to_string(),
+                level: c.level.clone(),
+                text: c.text.clone(),
+                timestamp_ms: c.timestamp_ms,
+            });
+        }
+        if let Some(ex) = &res.exception {
+            self.emit(BrowserEvent::RuntimeExceptionThrown {
+                tab_id: tab_id.to_string(),
+                text: ex.clone(),
+            });
+        }
+        Ok(res)
     }
 
     pub async fn act(&self, tab_id: &str, action: AgentAction) -> Result<ActionResult> {
@@ -1038,6 +1678,10 @@ impl BrowserFleet {
     }
 
     pub fn screenshot_png(&self, tab_id: &str) -> Result<Vec<u8>> {
+        self.screenshot_png_opts(tab_id, false)
+    }
+
+    pub fn screenshot_png_opts(&self, tab_id: &str, full_page: bool) -> Result<Vec<u8>> {
         let tab_arc = self.get_tab(tab_id)?;
         let ctx_id = tab_arc.lock().context_id.clone();
         let profile = self.get_context(&ctx_id)?.profile.read().clone();
@@ -1045,10 +1689,74 @@ impl BrowserFleet {
         let png = {
             let mut t = tab_arc.lock();
             t.last_touched_seq = seq;
-            t.screenshot_png(&profile)?
+            t.screenshot_png_opts(&profile, full_page)?
         };
         self.enforce_memory_budget();
         Ok(png)
+    }
+
+    pub fn print_to_pdf(&self, tab_id: &str) -> Result<Vec<u8>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        t.render_pdf()
+    }
+
+    pub fn add_init_script(&self, tab_id: &str, source: String) -> Result<String> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let id = format!("init-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        tab_arc.lock().init_scripts.push((id.clone(), source));
+        Ok(id)
+    }
+
+    pub fn remove_init_script(&self, tab_id: &str, identifier: &str) -> Result<bool> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        let before = t.init_scripts.len();
+        t.init_scripts.retain(|(id, _)| id != identifier);
+        Ok(t.init_scripts.len() < before)
+    }
+
+    pub fn response_body(&self, tab_id: &str, request_id: &str) -> Result<Option<StoredResponseBody>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let out = tab_arc.lock().get_response_body(request_id).cloned();
+        Ok(out)
+    }
+
+    pub fn child_frames(&self, tab_id: &str) -> Result<Vec<(String, String)>> {
+        Ok(self.get_tab(tab_id)?.lock().child_frames.clone())
+    }
+
+    pub fn set_security_policy(&self, policy: SecurityPolicy) {
+        self.config.write().security_policy = policy.clone();
+        self.http.set_security_policy(policy);
+    }
+
+    pub fn security_policy(&self) -> SecurityPolicy {
+        self.http.security_policy()
+    }
+
+    pub fn set_proxy(&self, proxy_url: Option<String>) -> Result<()> {
+        let parsed = match proxy_url.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Some(ProxyConfig::parse(p)?),
+            None => None,
+        };
+        self.config.write().proxy_url = proxy_url;
+        self.http.set_proxy(parsed);
+        Ok(())
+    }
+
+    pub fn set_blocked_urls(&self, patterns: Vec<String>) {
+        self.http.set_blocked_urls(patterns);
+    }
+
+    pub fn set_cache_disabled(&self, disabled: bool) {
+        self.http.set_cache_disabled(disabled);
+    }
+
+    pub fn set_dialog_policy(&self, accept: bool, prompt_reply: Option<String>) {
+        let mut cfg = self.config.write();
+        cfg.js_options.dialog_accept = accept;
+        cfg.js_options.dialog_prompt_reply = prompt_reply;
     }
 
     pub fn screenshot_svg(&self, tab_id: &str) -> Result<String> {
@@ -1468,4 +2176,122 @@ fn serialize_cdp_node(
         obj["children"] = serde_json::json!(ch);
     }
     obj
+}
+
+struct FleetJsNetHandler {
+    handle: tokio::runtime::Handle,
+    http: Arc<HttpClient>,
+    profile: BrowserProfile,
+    cookies: Arc<CookieJar>,
+    extra_headers: Vec<(String, String)>,
+    events: broadcast::Sender<BrowserEvent>,
+    tab_id: String,
+    req_counter: Arc<std::sync::atomic::AtomicU64>,
+    recorded: Arc<Mutex<Vec<(NetworkEntry, StoredResponseBody)>>>,
+}
+
+impl JsNetHandler for FleetJsNetHandler {
+    fn fetch(&self, req: JsNetRequest) -> std::result::Result<JsNetResponse, String> {
+        let rtype = if req.is_xhr {
+            ResourceType::Xhr
+        } else {
+            ResourceType::Fetch
+        };
+        let req_id = format!("req-{}", self.req_counter.fetch_add(1, Ordering::Relaxed));
+        let mut f_req = FetchRequest::get(&req.url)
+            .with_type(rtype)
+            .with_method(&req.method);
+        f_req.headers = req.headers.clone();
+        f_req.body = req.body;
+        f_req.timeout = std::time::Duration::from_secs(15);
+
+        let _ = self.events.send(BrowserEvent::NetworkRequestWillBeSent {
+            tab_id: self.tab_id.clone(),
+            request_id: req_id.clone(),
+            url: f_req.url.clone(),
+            method: f_req.method.clone(),
+            headers: req.headers.into_iter().collect(),
+            resource_type: rtype.as_cdp_str().into(),
+        });
+
+        match self
+            .handle
+            .block_on(self.http.fetch(&f_req, &self.profile, &self.cookies, &self.extra_headers))
+        {
+            Ok(resp) => {
+                let resp_map: HashMap<String, String> = resp.headers.iter().cloned().collect();
+                let _ = self.events.send(BrowserEvent::NetworkResponseReceived {
+                    tab_id: self.tab_id.clone(),
+                    request_id: req_id.clone(),
+                    url: resp.final_url.clone(),
+                    status: resp.status,
+                    mime_type: resp.content_type.clone(),
+                    protocol: resp.protocol.clone(),
+                    remote_ip: resp.remote_ip.clone(),
+                    headers: resp_map.clone(),
+                    resource_type: rtype.as_cdp_str().into(),
+                });
+                let _ = self.events.send(BrowserEvent::NetworkLoadingFinished {
+                    tab_id: self.tab_id.clone(),
+                    request_id: req_id.clone(),
+                    encoded_bytes: resp.body.len(),
+                });
+                let entry = NetworkEntry {
+                    request_id: req_id,
+                    url: resp.final_url.clone(),
+                    method: f_req.method,
+                    status: resp.status,
+                    mime_type: resp.content_type.clone(),
+                    timing_ms: resp.timing_ms,
+                    encoded_bytes: resp.body.len(),
+                    from_cache: resp.from_cache,
+                    resource_type: rtype.as_cdp_str().into(),
+                    protocol: resp.protocol,
+                    remote_ip: resp.remote_ip,
+                    headers: HashMap::new(),
+                    response_headers: resp_map,
+                };
+                let stored =
+                    StoredResponseBody::from_bytes(resp.body.clone(), resp.content_type.clone());
+                self.recorded.lock().push((entry, stored));
+                Ok(JsNetResponse {
+                    url: resp.final_url,
+                    status: resp.status,
+                    status_text: status_reason(resp.status).into(),
+                    headers: resp.headers,
+                    body: resp.body.to_vec(),
+                })
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self.events.send(BrowserEvent::NetworkLoadingFailed {
+                    tab_id: self.tab_id.clone(),
+                    request_id: req_id,
+                    error_text: msg.clone(),
+                    resource_type: rtype.as_cdp_str().into(),
+                });
+                Err(msg)
+            }
+        }
+    }
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
 }

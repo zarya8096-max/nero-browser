@@ -1,9 +1,14 @@
 use base64::Engine;
+use bytes::Bytes;
 use nero_ax::SnapshotMode;
 use nero_core::{NeroError, Result};
 use nero_dom::NodeId;
-use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput};
-use nero_net::{Cookie, ResourceRule, RuleAction};
+use nero_fleet::{
+    AgentAction, BrowserFleet, BulkTabInput, InterceptDecision, ResourceRule, RuleAction,
+    SecurityPolicy,
+};
+use nero_net::Cookie;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -49,6 +54,12 @@ pub struct CdpEvent {
 pub struct CdpSessionTable {
     /// sessionId -> tabId
     pub sessions: HashMap<String, String>,
+    pub network_enabled: bool,
+    pub fetch_enabled: bool,
+    pub page_enabled: bool,
+    pub runtime_enabled: bool,
+    pub target_discover: bool,
+    pub target_auto_attach: bool,
 }
 
 impl CdpSessionTable {
@@ -58,28 +69,35 @@ impl CdpSessionTable {
         sid
     }
 
-    pub fn resolve<'a>(&'a self, session_id: Option<&str>, default_tab: Option<&'a str>) -> Option<&'a str> {
+    pub fn resolve<'a>(&'a self, session_id: Option<&str>, default_tab: Option<&'a str>) -> Option<String> {
         if let Some(sid) = session_id {
             if let Some(tid) = self.sessions.get(sid) {
-                return Some(tid.as_str());
+                return Some(tid.clone());
             }
         }
-        default_tab
+        default_tab.map(|s| s.to_string())
+    }
+
+    pub fn session_for_tab(&self, tab_id: &str) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|(_, v)| v.as_str() == tab_id)
+            .map(|(k, _)| k.clone())
     }
 }
 
 /// Dispatches any Chrome DevTools Protocol v1.3 command against `BrowserFleet`.
-/// Returns `(CdpResponse, Vec<CdpEvent>)` so lifecycle events are emitted immediately on the socket.
+/// Uses a lock-free async architecture: the `Mutex<CdpSessionTable>` is never held across `.await`.
 pub async fn dispatch_cdp(
     fleet: &Arc<BrowserFleet>,
-    sessions: &mut CdpSessionTable,
+    sessions: &Arc<Mutex<CdpSessionTable>>,
     default_tab_id: Option<&str>,
     req: CdpRequest,
 ) -> (CdpResponse, Vec<CdpEvent>) {
     let mut events = Vec::new();
     let target_tab = sessions
-        .resolve(req.session_id.as_deref(), default_tab_id)
-        .map(|s| s.to_string());
+        .lock()
+        .resolve(req.session_id.as_deref(), default_tab_id);
 
     let res = execute_method(
         fleet,
@@ -122,7 +140,7 @@ pub async fn dispatch_cdp(
 
 async fn execute_method(
     fleet: &Arc<BrowserFleet>,
-    sessions: &mut CdpSessionTable,
+    sessions: &Arc<Mutex<CdpSessionTable>>,
     tab_id: Option<&str>,
     method: &str,
     params: &Value,
@@ -145,7 +163,7 @@ async fn execute_method(
                 "product": prof.cdp_product_string(),
                 "revision": "@nero-browser-0.1.0",
                 "userAgent": prof.user_agent,
-                "jsVersion": "NeroJS-ES2024"
+                "jsVersion": "QuickJS-NG-ES2023"
             }))
         }
         "Browser.close" => {
@@ -157,7 +175,20 @@ async fn execute_method(
         }
 
         // ==================== Target ====================
-        "Target.setDiscoverTargets" | "Target.setAutoAttach" => Ok(json!({})),
+        "Target.setDiscoverTargets" => {
+            sessions.lock().target_discover = params
+                .get("discover")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Ok(json!({}))
+        }
+        "Target.setAutoAttach" => {
+            sessions.lock().target_auto_attach = params
+                .get("autoAttach")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Ok(json!({}))
+        }
         "Target.getTargetInfo" => {
             let tid = params
                 .get("targetId")
@@ -224,7 +255,24 @@ async fn execute_method(
                     message: "missing targetId".into(),
                 })?;
             let _ = fleet.tab_info(tid)?;
-            let sid = sessions.attach(tid.to_string());
+            let sid = sessions.lock().attach(tid.to_string());
+            let info = fleet.tab_info(tid)?;
+            events.push(CdpEvent {
+                method: "Target.attachedToTarget".into(),
+                params: json!({
+                    "sessionId": sid,
+                    "targetInfo": {
+                        "targetId": info.id,
+                        "type": "page",
+                        "title": info.title,
+                        "url": info.url,
+                        "attached": true,
+                        "browserContextId": info.context_id
+                    },
+                    "waitingForDebugger": false
+                }),
+                session_id: None,
+            });
             Ok(json!({ "sessionId": sid }))
         }
         "Target.createBrowserContext" => {
@@ -241,7 +289,44 @@ async fn execute_method(
         }
 
         // ==================== Page ====================
-        "Page.enable" | "Page.disable" | "Page.setLifecycleEventsEnabled" | "Page.bringToFront" => {
+        "Page.enable" => {
+            sessions.lock().page_enabled = true;
+            Ok(json!({}))
+        }
+        "Page.disable" => {
+            sessions.lock().page_enabled = false;
+            Ok(json!({}))
+        }
+        "Page.setLifecycleEventsEnabled" | "Page.bringToFront" => Ok(json!({})),
+        "Page.addScriptToEvaluateOnNewDocument" => {
+            let tid = require_tab()?;
+            let src = params
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let id = fleet.add_init_script(tid, src)?;
+            Ok(json!({ "identifier": id }))
+        }
+        "Page.removeScriptToEvaluateOnNewDocument" => {
+            let tid = require_tab()?;
+            let id = params
+                .get("identifier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let _ = fleet.remove_init_script(tid, id)?;
+            Ok(json!({}))
+        }
+        "Page.handleJavaScriptDialog" => {
+            let accept = params
+                .get("accept")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let prompt_text = params
+                .get("promptText")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            fleet.set_dialog_policy(accept, prompt_text);
             Ok(json!({}))
         }
         "Page.navigate" => {
@@ -327,6 +412,24 @@ async fn execute_method(
         "Page.getFrameTree" => {
             let tid = require_tab()?;
             let info = fleet.tab_info(tid)?;
+            let child_frames: Vec<Value> = fleet
+                .child_frames(tid)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(fid, furl)| {
+                    json!({
+                        "frame": {
+                            "id": fid,
+                            "parentId": tid,
+                            "loaderId": "loader-sub",
+                            "url": furl,
+                            "mimeType": "text/html",
+                            "securityOrigin": furl
+                        },
+                        "childFrames": []
+                    })
+                })
+                .collect();
             Ok(json!({
                 "frameTree": {
                     "frame": {
@@ -336,7 +439,7 @@ async fn execute_method(
                         "mimeType": "text/html",
                         "securityOrigin": info.url
                     },
-                    "childFrames": []
+                    "childFrames": child_frames
                 }
             }))
         }
@@ -348,8 +451,19 @@ async fn execute_method(
         }
         "Page.captureScreenshot" => {
             let tid = require_tab()?;
-            let png = fleet.screenshot_png(tid)?;
+            let full_page = params
+                .get("captureBeyondViewport")
+                .or_else(|| params.get("fullPage"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let png = fleet.screenshot_png_opts(tid, full_page)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+            Ok(json!({ "data": b64 }))
+        }
+        "Page.printToPDF" => {
+            let tid = require_tab()?;
+            let pdf = fleet.print_to_pdf(tid)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(pdf);
             Ok(json!({ "data": b64 }))
         }
 
@@ -471,14 +585,38 @@ async fn execute_method(
         }
 
         // ==================== Runtime ====================
-        "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" => Ok(json!({})),
+        "Runtime.enable" => {
+            sessions.lock().runtime_enabled = true;
+            events.push(CdpEvent {
+                method: "Runtime.executionContextCreated".into(),
+                params: json!({
+                    "context": {
+                        "id": 1,
+                        "origin": "",
+                        "name": "main",
+                        "auxData": { "isDefault": true, "type": "default" }
+                    }
+                }),
+                session_id,
+            });
+            Ok(json!({}))
+        }
+        "Runtime.disable" => {
+            sessions.lock().runtime_enabled = false;
+            Ok(json!({}))
+        }
+        "Runtime.runIfWaitingForDebugger" => Ok(json!({})),
         "Runtime.evaluate" => {
             let tid = require_tab()?;
             let expr = params
                 .get("expression")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let eval = fleet.eval_js(tid, expr)?;
+            let await_promise = params
+                .get("awaitPromise")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let eval = fleet.eval_js_async(tid, expr, await_promise).await?;
             for entry in eval.console {
                 events.push(CdpEvent {
                     method: "Runtime.consoleAPICalled".into(),
@@ -571,7 +709,35 @@ async fn execute_method(
         }
 
         // ==================== Network & Storage ====================
-        "Network.enable" | "Network.disable" => Ok(json!({})),
+        "Network.enable" => {
+            sessions.lock().network_enabled = true;
+            Ok(json!({}))
+        }
+        "Network.disable" => {
+            sessions.lock().network_enabled = false;
+            Ok(json!({}))
+        }
+        "Network.setBlockedURLs" => {
+            let urls: Vec<String> = params
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            fleet.set_blocked_urls(urls);
+            Ok(json!({}))
+        }
+        "Network.setCacheDisabled" => {
+            let disabled = params
+                .get("cacheDisabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            fleet.set_cache_disabled(disabled);
+            Ok(json!({}))
+        }
         "Network.getCookies" | "Storage.getCookies" => {
             let urls: Option<Vec<String>> = params.get("urls").and_then(|v| {
                 v.as_array().map(|a| {
@@ -650,8 +816,135 @@ async fn execute_method(
         }
         "Network.getResponseBody" => {
             let tid = require_tab()?;
+            if let Some(req_id) = params.get("requestId").and_then(|v| v.as_str()) {
+                if let Some(stored) = fleet.response_body(tid, req_id)? {
+                    if stored.is_binary {
+                        return Ok(json!({
+                            "body": base64::engine::general_purpose::STANDARD.encode(&stored.body),
+                            "base64Encoded": true
+                        }));
+                    }
+                    return Ok(json!({
+                        "body": String::from_utf8_lossy(&stored.body),
+                        "base64Encoded": false
+                    }));
+                }
+            }
             let body = fleet.last_response_body(tid)?;
             Ok(json!({ "body": body, "base64Encoded": false }))
+        }
+
+        // ==================== Fetch (Real Request Interception) ====================
+        "Fetch.enable" => {
+            let mut patterns = Vec::new();
+            if let Some(arr) = params.get("patterns").and_then(|v| v.as_array()) {
+                for p in arr {
+                    let pat = p
+                        .get("urlPattern")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("*")
+                        .to_string();
+                    let rt = p
+                        .get("resourceType")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    patterns.push((pat, rt));
+                }
+            }
+            fleet.fetch_hub.enable(patterns);
+            sessions.lock().fetch_enabled = true;
+            Ok(json!({}))
+        }
+        "Fetch.disable" => {
+            fleet.fetch_hub.disable();
+            sessions.lock().fetch_enabled = false;
+            Ok(json!({}))
+        }
+        "Fetch.continueRequest" => {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = params.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let method = params.get("method").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let headers = params.get("headers").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|h| {
+                        Some((
+                            h.get("name")?.as_str()?.to_string(),
+                            h.get("value")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            });
+            let post_data = params
+                .get("postData")
+                .and_then(|v| v.as_str())
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
+            fleet.fetch_hub.resolve(
+                req_id,
+                InterceptDecision::Continue {
+                    url,
+                    method,
+                    headers,
+                    post_data,
+                },
+            );
+            Ok(json!({}))
+        }
+        "Fetch.failRequest" => {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reason = params
+                .get("errorReason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Aborted")
+                .to_string();
+            fleet
+                .fetch_hub
+                .resolve(req_id, InterceptDecision::Fail { reason });
+            Ok(json!({}))
+        }
+        "Fetch.fulfillRequest" => {
+            let req_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let status = params
+                .get("responseCode")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200) as u16;
+            let headers: Vec<(String, String)> = params
+                .get("responseHeaders")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            Some((
+                                h.get("name")?.as_str()?.to_string(),
+                                h.get("value")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = params
+                .get("body")
+                .and_then(|v| v.as_str())
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                .map(Bytes::from)
+                .unwrap_or_default();
+            fleet.fetch_hub.resolve(
+                req_id,
+                InterceptDecision::Fulfill {
+                    status,
+                    headers,
+                    body,
+                },
+            );
+            Ok(json!({}))
         }
 
         // ==================== CSS & Emulation ====================
@@ -882,11 +1175,29 @@ async fn execute_method(
             fleet.clear_network_rules();
             Ok(json!({ "ok": true }))
         }
+        "Nero.getSecurityPolicy" => Ok(serde_json::to_value(fleet.security_policy()).unwrap()),
+        "Nero.setSecurityPolicy" => {
+            let policy: SecurityPolicy = serde_json::from_value(params.clone()).map_err(|e| {
+                NeroError::Cdp {
+                    code: -32602,
+                    message: format!("invalid security policy: {e}"),
+                }
+            })?;
+            fleet.set_security_policy(policy.clone());
+            Ok(serde_json::to_value(policy).unwrap())
+        }
+        "Nero.setProxy" => {
+            let url = params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            fleet.set_proxy(url)?;
+            Ok(json!({ "ok": true }))
+        }
 
-        // Gracefully no-op common Playwright/Puppeteer init domains
+        // Gracefully no-op ancillary DevTools init domains
         m if m.starts_with("Security.")
             || m.starts_with("Log.")
-            || m.starts_with("Fetch.")
             || m.starts_with("Overlay.")
             || m.starts_with("Inspector.") =>
         {

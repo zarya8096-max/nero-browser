@@ -11,6 +11,11 @@ nero-dom.workspace = true
 nero-layout.workspace = true
 nero-style.workspace = true
 percent-encoding.workspace = true
+rquickjs = { version = "0.15", features = ["array-buffer", "classes", "properties"] }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.15", features = ["array-buffer", "classes", "properties", "bindgen"] }

@@ -37,6 +37,20 @@ enum Commands {
         chromium_bridge: Option<String>,
         #[arg(long, default_value = "linux")]
         device: String,
+        #[arg(long, default_value_t = false)]
+        block_private_ips: bool,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_external_resources: bool,
+        #[arg(long, default_value_t = 64)]
+        js_memory_mb: usize,
+        #[arg(long, default_value_t = 5000)]
+        js_timeout_ms: u64,
+        #[arg(long)]
+        auth_token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        cors_allow_all: bool,
     },
     /// Run native Model Context Protocol (MCP) server over stdio for AI coding agents
     Mcp {
@@ -121,6 +135,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_warm_tabs,
             chromium_bridge,
             device,
+            block_private_ips,
+            proxy,
+            no_external_resources,
+            js_memory_mb,
+            js_timeout_ms,
+            auth_token,
+            cors_allow_all,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -132,22 +153,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             budget.max_hot_tabs = max_hot_tabs;
             budget.max_warm_tabs = max_warm_tabs;
 
-            let fleet = BrowserFleet::new(FleetConfig {
+            let mut cfg = FleetConfig {
                 budget,
                 default_profile: parse_device(&device),
                 run_inline_scripts: true,
+                load_external_resources: !no_external_resources,
+                proxy_url: proxy.clone(),
                 chromium_bridge_ws: chromium_bridge.clone(),
-            });
+                ..FleetConfig::default()
+            };
+            cfg.security_policy.block_private_ips = block_private_ips;
+            cfg.js_options.memory_limit_bytes = js_memory_mb.max(4) * 1024 * 1024;
+            cfg.js_options.timeout_ms = js_timeout_ms.max(100);
+            let fleet = BrowserFleet::new(cfg);
 
             let addr = format!("{host}:{port}");
-            let app = server::build_app(fleet, addr.clone());
+            let app = server::build_app_with_options(
+                fleet,
+                addr.clone(),
+                auth_token.clone(),
+                cors_allow_all,
+            );
             let listener = TcpListener::bind(&addr).await?;
 
-            tracing::info!("Nero Browser listening on http://{addr}");
+            tracing::info!("Nero Browser v0.2 listening on http://{addr}");
             tracing::info!("  Dashboard : http://{addr}/");
             tracing::info!("  CDP v1.3  : ws://{addr}/devtools/browser  (HTTP: http://{addr}/json/version)");
             tracing::info!("  REST API  : http://{addr}/v1/tabs");
             tracing::info!("  HTTP MCP  : http://{addr}/mcp");
+            tracing::info!("  Engine    : QuickJS-NG ES2023+ | HTTP/2 + H1 Keep-Alive | Brotli/Zstd");
+            tracing::info!("  Security  : block_private_ips={block_private_ips} | auth={}", auth_token.is_some());
             tracing::info!("  RAM Limit : {max_memory_mb} MB (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, Frozen=LZ4)");
             if let Some(ws) = chromium_bridge {
                 tracing::info!("  Blink Escalation Bridge: {ws}");

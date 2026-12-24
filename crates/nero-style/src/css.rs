@@ -13,11 +13,12 @@ pub struct MediaCondition {
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
     pub print_only: bool,
+    pub dark_only: bool,
 }
 
 impl MediaCondition {
     pub fn matches(&self, viewport: Viewport) -> bool {
-        if self.print_only {
+        if self.print_only || self.dark_only {
             return false;
         }
         let w = viewport.width as f32;
@@ -46,14 +47,16 @@ pub struct StyleRule {
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
+    pub imports: Vec<String>,
 }
 
 impl Stylesheet {
     pub fn parse(css: &str) -> Self {
         let cleaned = strip_comments(css);
         let mut rules = Vec::new();
-        parse_block(&cleaned, None, &mut rules);
-        Self { rules }
+        let mut imports = Vec::new();
+        parse_block(&cleaned, None, &mut rules, &mut imports);
+        Self { rules, imports }
     }
 }
 
@@ -81,7 +84,12 @@ fn strip_comments(css: &str) -> String {
     out
 }
 
-fn parse_block(input: &str, media: Option<MediaCondition>, out: &mut Vec<StyleRule>) {
+fn parse_block(
+    input: &str,
+    media: Option<MediaCondition>,
+    out: &mut Vec<StyleRule>,
+    imports: &mut Vec<String>,
+) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -94,7 +102,7 @@ fn parse_block(input: &str, media: Option<MediaCondition>, out: &mut Vec<StyleRu
             break;
         }
 
-        // At-rules (`@media`, `@keyframes`, `@import`, etc.)
+        // At-rules (`@media`, `@supports`, `@layer`, `@keyframes`, `@import`, etc.)
         if bytes[i] == b'@' {
             let start = i;
             while i < len && bytes[i] != b'{' && bytes[i] != b';' {
@@ -102,18 +110,31 @@ fn parse_block(input: &str, media: Option<MediaCondition>, out: &mut Vec<StyleRu
             }
             let prelude = input[start..i].trim();
             if i < len && bytes[i] == b';' {
+                let lower = prelude.to_ascii_lowercase();
+                if lower.starts_with("@import") {
+                    if let Some(href) = extract_import_url(prelude) {
+                        imports.push(href);
+                    }
+                }
                 i += 1;
                 continue;
             }
             if i < len && bytes[i] == b'{' {
                 let (inner, after) = extract_braces(input, i);
                 i = after;
+                let lower = prelude.to_ascii_lowercase();
                 if let Some(cond_str) = prelude
                     .strip_prefix("@media")
                     .or_else(|| prelude.strip_prefix("@MEDIA"))
                 {
                     let cond = parse_media_condition(cond_str);
-                    parse_block(inner, Some(cond), out);
+                    parse_block(inner, Some(cond), out, imports);
+                } else if lower.starts_with("@supports")
+                    || lower.starts_with("@layer")
+                    || lower.starts_with("@scope")
+                {
+                    // Unwrap modern CSS cascade/feature blocks
+                    parse_block(inner, media.clone(), out, imports);
                 }
                 continue;
             }
@@ -186,6 +207,9 @@ fn parse_media_condition(cond: &str) -> MediaCondition {
     if lower.contains("print") && !lower.contains("screen") && !lower.contains("all") {
         mc.print_only = true;
     }
+    if lower.contains("prefers-color-scheme") && lower.contains("dark") {
+        mc.dark_only = true;
+    }
     if let Some(idx) = lower.find("min-width") {
         mc.min_width = extract_px_after(&lower[idx..]);
     }
@@ -193,6 +217,21 @@ fn parse_media_condition(cond: &str) -> MediaCondition {
         mc.max_width = extract_px_after(&lower[idx..]);
     }
     mc
+}
+
+fn extract_import_url(prelude: &str) -> Option<String> {
+    let rest = prelude.get(7..)?.trim();
+    let candidate = if let Some(inner) = rest.strip_prefix("url(").or_else(|| rest.strip_prefix("URL(")) {
+        inner.split(')').next()?.trim()
+    } else {
+        rest.split_ascii_whitespace().next()?
+    };
+    let clean = candidate.trim_matches(['\'', '"']).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
 }
 
 fn extract_px_after(s: &str) -> Option<f32> {

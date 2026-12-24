@@ -131,7 +131,8 @@ async fn hostile_javascript_is_safely_sandboxed() {
         .unwrap();
     assert!(safe.exception.is_none());
     let s = safe.result.value.unwrap();
-    assert_eq!(s.as_str().unwrap(), r#"{"caught":true,"t":"undefined"}"#);
+    let parsed: serde_json::Value = serde_json::from_str(s.as_str().unwrap()).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "t": "undefined", "caught": true }));
 }
 
 #[tokio::test]

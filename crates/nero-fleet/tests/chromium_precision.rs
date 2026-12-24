@@ -233,12 +233,12 @@ async fn es6_javascript_hoisting_this_destructuring_spread_switch_map_set_promis
             do { c++; } while (c < 2);
             const pow = 2 ** 4;
 
-            // 4. Map, Set, Promise.resolve().then()
+            // 4. Map, Set, Promise.resolve().then() (real ES2023 microtask order!)
             const m = new Map([["k", 99]]);
             m.set("z", 1);
             const s = new Set([1, 1, 2, 3]);
             let pVal = 0;
-            Promise.resolve(21).then(v => { pVal = v * 2; });
+            const p = Promise.resolve(21).then(v => { pVal = v * 2; });
 
             // 5. DOM addEventListener + click()
             let clicks = 0;
@@ -247,7 +247,7 @@ async fn es6_javascript_hoisting_this_destructuring_spread_switch_map_set_promis
             btn.click();
             btn.click();
 
-            JSON.stringify({
+            p.then(() => JSON.stringify({
                 hoisted,
                 method: base.inc(5),
                 x, d, first, second,
@@ -255,7 +255,7 @@ async fn es6_javascript_hoisting_this_destructuring_spread_switch_map_set_promis
                 sw, c, pow,
                 mapGet: m.get("k"), mapSize: m.size, setSize: s.size,
                 pVal, clicks
-            });
+            }));
             "#,
         )
         .unwrap();

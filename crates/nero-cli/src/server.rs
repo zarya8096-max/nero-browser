@@ -1,24 +1,36 @@
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use nero_ax::SnapshotMode;
 use nero_cdp::{cdp_router, CdpState};
 use nero_core::NeroError;
-use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput, ResourceRule, RuleAction};
+use nero_fleet::{AgentAction, BrowserFleet, BulkTabInput, ResourceRule, RuleAction, SecurityPolicy};
 use nero_mcp::{handle_mcp_request, McpRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 #[derive(Clone)]
 pub struct AppState {
     pub fleet: Arc<BrowserFleet>,
 }
 
+#[allow(dead_code)]
 pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
+    build_app_with_options(fleet, public_host, None, false)
+}
+
+pub fn build_app_with_options(
+    fleet: Arc<BrowserFleet>,
+    public_host: String,
+    auth_token: Option<String>,
+    cors_allow_all: bool,
+) -> Router {
     let cdp = cdp_router(CdpState {
         fleet: Arc::clone(&fleet),
         public_host,
@@ -31,6 +43,8 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/mcp", post(http_mcp))
         .route("/v1/memory", get(memory_report))
+        .route("/v1/security", get(get_security_policy).post(set_security_policy))
+        .route("/v1/proxy", post(set_proxy))
         .route("/v1/freeze-idle", post(freeze_idle))
         .route("/v1/contexts", get(list_contexts).post(create_context))
         .route("/v1/contexts/:id", delete(dispose_context))
@@ -39,6 +53,7 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/v1/tabs/:id", get(get_tab).delete(close_tab))
         .route("/v1/tabs/:id/navigate", post(navigate_tab))
         .route("/v1/tabs/:id/content", post(set_content))
+        .route("/v1/tabs/:id/init-scripts", post(add_init_script))
         .route("/v1/tabs/:id/snapshot", get(snapshot_tab))
         .route("/v1/tabs/:id/axtree", get(axtree_tab))
         .route("/v1/tabs/:id/extract", get(extract_tab))
@@ -57,17 +72,70 @@ pub fn build_app(fleet: Arc<BrowserFleet>, public_host: String) -> Router {
         .route("/v1/tabs/:id/back", post(go_back_tab))
         .route("/v1/tabs/:id/forward", post(go_forward_tab))
         .route("/v1/tabs/:id/screenshot", get(screenshot_tab))
+        .route("/v1/tabs/:id/pdf", get(pdf_tab))
         .route("/v1/tabs/:id/freeze", post(freeze_tab))
         .route("/v1/tabs/:id/thaw", post(thaw_tab))
         .route("/v1/tabs/:id/escalate", post(escalate_tab))
         .route("/v1/tabs/:id/network", get(network_log))
+        .route("/v1/tabs/:id/network/:req_id/body", get(network_response_body))
         .route("/v1/tabs/:id/console", get(console_log))
         .route("/v1/stress", post(stress_spawn))
         .with_state(state);
 
-    api.merge(cdp)
+    let cors = if cors_allow_all {
+        CorsLayer::permissive()
+    } else {
+        CorsLayer::new().allow_origin(AllowOrigin::predicate(|origin, _| {
+            let s = origin.as_bytes();
+            s.starts_with(b"http://127.0.0.1")
+                || s.starts_with(b"http://localhost")
+                || s.starts_with(b"http://[::1]")
+        }))
+    };
+
+    let mut router = api
+        .merge(cdp)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors);
+
+    if let Some(expected) = auth_token.filter(|t| !t.is_empty()) {
+        let token = Arc::new(expected);
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let expected = Arc::clone(&token);
+            async move {
+                if req.uri().path() == "/health" {
+                    return next.run(req).await;
+                }
+                let bearer_ok = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(|t| t == expected.as_str())
+                    .unwrap_or(false);
+                let query_ok = req
+                    .uri()
+                    .query()
+                    .map(|q| {
+                        q.split('&').any(|pair| {
+                            pair.strip_prefix("token=") == Some(expected.as_str())
+                        })
+                    })
+                    .unwrap_or(false);
+                if bearer_ok || query_ok {
+                    next.run(req).await
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "unauthorized: valid Bearer token or ?token= required" })),
+                    )
+                        .into_response()
+                }
+            }
+        }));
+    }
+
+    router
 }
 
 fn api_err(e: NeroError) -> (StatusCode, Json<Value>) {
@@ -84,7 +152,81 @@ fn api_err(e: NeroError) -> (StatusCode, Json<Value>) {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok", "engine": "nero-browser", "version": "0.1.0" }))
+    Json(json!({ "status": "ok", "engine": "nero-browser", "version": "0.2.0", "js": "QuickJS-NG-ES2023" }))
+}
+
+async fn get_security_policy(State(st): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(st.fleet.security_policy()).unwrap())
+}
+
+async fn set_security_policy(
+    State(st): State<AppState>,
+    Json(policy): Json<SecurityPolicy>,
+) -> Json<Value> {
+    st.fleet.set_security_policy(policy.clone());
+    Json(serde_json::to_value(policy).unwrap())
+}
+
+#[derive(Deserialize)]
+struct SetProxyReq {
+    url: Option<String>,
+}
+
+async fn set_proxy(
+    State(st): State<AppState>,
+    Json(req): Json<SetProxyReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.fleet.set_proxy(req.url.clone()).map_err(api_err)?;
+    Ok(Json(json!({ "ok": true, "proxy": req.url })))
+}
+
+#[derive(Deserialize)]
+struct InitScriptReq {
+    source: String,
+}
+
+async fn add_init_script(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<InitScriptReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ident = st.fleet.add_init_script(&id, req.source).map_err(api_err)?;
+    Ok(Json(json!({ "identifier": ident })))
+}
+
+async fn pdf_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    let pdf = st.fleet.print_to_pdf(&id).map_err(api_err)?;
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, "application/pdf")], pdf).into_response())
+}
+
+async fn network_response_body(
+    State(st): State<AppState>,
+    Path((id, req_id)): Path<(String, String)>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match st.fleet.response_body(&id, &req_id).map_err(api_err)? {
+        Some(stored) => {
+            if stored.is_binary {
+                Ok(Json(json!({
+                    "body": base64::engine::general_purpose::STANDARD.encode(&stored.body),
+                    "base64Encoded": true,
+                    "mimeType": stored.mime_type
+                })))
+            } else {
+                Ok(Json(json!({
+                    "body": String::from_utf8_lossy(&stored.body),
+                    "base64Encoded": false,
+                    "mimeType": stored.mime_type
+                })))
+            }
+        }
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("response body not found for {req_id}") })),
+        )),
+    }
 }
 
 async fn http_mcp(State(st): State<AppState>, Json(req): Json<McpRequest>) -> Json<Value> {
@@ -444,7 +586,11 @@ async fn eval_tab(
     Path(id): Path<String>,
     Json(req): Json<EvalReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let res = st.fleet.eval_js(&id, &req.expression).map_err(api_err)?;
+    let res = st
+        .fleet
+        .eval_js_async(&id, &req.expression, true)
+        .await
+        .map_err(api_err)?;
     Ok(Json(serde_json::to_value(res).unwrap()))
 }
 
@@ -568,6 +714,7 @@ async fn clear_network_rules(State(st): State<AppState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct ScreenshotQuery {
     format: Option<String>,
+    full_page: Option<bool>,
 }
 
 async fn screenshot_tab(
@@ -576,7 +723,10 @@ async fn screenshot_tab(
     Query(q): Query<ScreenshotQuery>,
 ) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
     if q.format.as_deref() == Some("png") {
-        let png = st.fleet.screenshot_png(&id).map_err(api_err)?;
+        let png = st
+            .fleet
+            .screenshot_png_opts(&id, q.full_page.unwrap_or(false))
+            .map_err(api_err)?;
         Ok((StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png).into_response())
     } else {
         let svg = st.fleet.screenshot_svg(&id).map_err(api_err)?;

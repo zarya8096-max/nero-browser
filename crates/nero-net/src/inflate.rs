@@ -1,4 +1,52 @@
 use nero_core::{NeroError, Result};
+use std::io::{Cursor, Read};
+
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Pure-Rust Brotli (`br`) decompressor with strict output cap against compression bombs.
+pub fn decompress_brotli(input: &[u8]) -> Result<Vec<u8>> {
+    let mut reader = brotli_decompressor::Decompressor::new(Cursor::new(input), 4096);
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).min(1024 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| NeroError::Compression(format!("brotli decode: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_DECOMPRESSED_BYTES {
+            return Err(NeroError::Compression(
+                "decompressed brotli response exceeds 64MB cap".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Pure-Rust Zstandard (`zstd`) decompressor with strict output cap against compression bombs.
+pub fn decompress_zstd(input: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(input))
+        .map_err(|e| NeroError::Compression(format!("zstd init: {e}")))?;
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).min(1024 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| NeroError::Compression(format!("zstd decode: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_DECOMPRESSED_BYTES {
+            return Err(NeroError::Compression(
+                "decompressed zstd response exceeds 64MB cap".into(),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
 
 /// Pure-Rust RFC 1952 GZIP decompressor.
 pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>> {

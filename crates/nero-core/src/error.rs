@@ -25,6 +25,9 @@ pub enum NeroError {
     #[error("network error: {0}")]
     Network(String),
 
+    #[error("blocked by security policy: {0}")]
+    Blocked(String),
+
     #[error("javascript error: {0}")]
     JavaScript(String),
 
