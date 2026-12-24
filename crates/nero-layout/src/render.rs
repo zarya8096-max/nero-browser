@@ -20,6 +20,9 @@ pub fn render_svg(
     ));
     svg.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"#ffffff\"/>"));
 
+    let mut defs = String::new();
+    let mut body = String::with_capacity(4096);
+
     for &id in &layout.paint_order {
         let Some(lb) = layout.get(id) else { continue };
         if !lb.visible || !lb.in_viewport {
@@ -33,15 +36,28 @@ pub fn render_svg(
         } else {
             String::new()
         };
+        let clip_attr = if st.overflow_hidden && r.width > 0.0 && r.height > 0.0 {
+            defs.push_str(&format!(
+                "<clipPath id=\"clip-{}\"><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\"/></clipPath>",
+                id.0, r.x, r.y, r.width, r.height, rx
+            ));
+            format!(" clip-path=\"url(#clip-{})\"", id.0)
+        } else {
+            String::new()
+        };
 
         if st.box_shadow {
-            svg.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"rgba(15,23,42,0.12)\"/>",
-                r.x + 2.0, r.y + 3.0, r.width, r.height, rx
+            body.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"rgba(15,23,42,0.08)\"/>",
+                r.x + 2.0, r.y + 4.0, r.width, r.height, rx
+            ));
+            body.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"rgba(15,23,42,0.06)\"/>",
+                r.x + 1.0, r.y + 2.0, r.width, r.height, rx
             ));
         }
         if st.background_color.a > 0 {
-            svg.push_str(&format!(
+            body.push_str(&format!(
                 "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"{}\"{op_attr}/>",
                 r.x, r.y, r.width, r.height, rx, st.background_color.to_css_string()
             ));
@@ -49,7 +65,7 @@ pub fn render_svg(
 
         let tag = doc.node(id).tag;
         if tag == sym::HR {
-            svg.push_str(&format!(
+            body.push_str(&format!(
                 "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
                 r.x, r.y, r.x + r.width, r.y, st.border_color.to_css_string()
             ));
@@ -68,24 +84,45 @@ pub fn render_svg(
                 .max(st.border_width.left)
                 .max(if is_control { 1.0 } else { 0.0 });
             if sw > 0.0 {
-                svg.push_str(&format!(
+                body.push_str(&format!(
                     "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.1}\" rx=\"{:.1}\"{op_attr}/>",
                     r.x, r.y, r.width, r.height, st.border_color.to_css_string(), sw, rx
                 ));
             }
         }
 
+        if tag == sym::IFRAME {
+            body.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-dasharray=\"4 2\" rx=\"{:.1}\"/>",
+                r.x, r.y, r.width, r.height, rx
+            ));
+            let label = doc.get_attr(id, sym::TITLE).or_else(|| doc.get_attr(id, sym::SRC)).unwrap_or("iframe");
+            body.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"10\" fill=\"#475569\" clip-path=\"none\">[iframe] {}</text>",
+                r.x + 6.0, r.y + 15.0, xml_escape(&label.chars().take(48).collect::<String>())
+            ));
+            continue;
+        }
+
         if tag == sym::IMG {
-            svg.push_str(&format!(
+            body.push_str(&format!(
                 "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#f1f5f9\" stroke=\"#cbd5e1\" rx=\"{:.1}\"/>",
                 r.x, r.y, r.width, r.height, rx
             ));
+            body.push_str(&format!(
+                "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>",
+                r.x, r.y, r.x + r.width, r.y + r.height
+            ));
+            body.push_str(&format!(
+                "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>",
+                r.x + r.width, r.y, r.x, r.y + r.height
+            ));
             let alt = doc.get_attr(id, sym::ALT).unwrap_or("img");
             if !alt.is_empty() {
-                svg.push_str(&format!(
-                    "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#64748b\">{}</text>",
-                    r.x + 6.0,
-                    r.y + 16.0,
+                body.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#475569\">{}</text>",
+                    r.x + r.width * 0.5,
+                    r.y + (r.height * 0.5).max(14.0),
                     xml_escape(alt)
                 ));
             }
@@ -95,15 +132,18 @@ pub fn render_svg(
         let direct_text = direct_label_text(doc, id);
         if !direct_text.is_empty() {
             let escaped = xml_escape(&direct_text);
+            let is_rtl = contains_rtl(&direct_text);
             let (tx, anchor) = match st.text_align {
                 TextAlign::Center => (r.x + r.width * 0.5, "middle"),
                 TextAlign::Right => (r.x + r.width - 6.0, "end"),
+                _ if is_rtl => (r.x + r.width - 6.0, "end"),
                 _ => (r.x + 6.0, "start"),
             };
+            let dir_attr = if is_rtl { " direction=\"rtl\" unicode-bidi=\"isolate\"" } else { "" };
             let weight = if st.font_weight >= 600 { " font-weight=\"bold\"" } else { "" };
             let deco = if st.text_decoration_underline { " text-decoration=\"underline\"" } else { "" };
-            svg.push_str(&format!(
-                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-family=\"{}\" font-size=\"{:.0}\"{weight}{deco} fill=\"{}\"{op_attr}>{escaped}</text>",
+            body.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\"{dir_attr} font-family=\"{}\" font-size=\"{:.0}\"{weight}{deco} fill=\"{}\"{op_attr}{clip_attr}>{escaped}</text>",
                 tx,
                 r.y + st.font_size + 4.0,
                 xml_escape(&st.font_family),
@@ -113,13 +153,13 @@ pub fn render_svg(
         }
 
         if let Some(ref_id) = refs.get(&id) {
-            svg.push_str(&format!(
+            body.push_str(&format!(
                 "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"14\" rx=\"2\" fill=\"#2563eb\" opacity=\"0.9\"/>",
                 r.x,
                 (r.y - 2.0).max(0.0),
                 (ref_id.len() as f32 * 7.0 + 6.0)
             ));
-            svg.push_str(&format!(
+            body.push_str(&format!(
                 "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"10\" fill=\"#ffffff\">{}</text>",
                 r.x + 3.0,
                 (r.y + 9.0).max(10.0),
@@ -128,6 +168,24 @@ pub fn render_svg(
         }
     }
 
+    for &(owner, is_after, ref text, rect) in &layout.pseudo_boxes {
+        let pst = if is_after { styles.after(owner) } else { styles.before(owner) };
+        let (color, fsize) = pst
+            .map(|s| (s.color.to_css_string(), s.font_size.min(48.0)))
+            .unwrap_or_else(|| ("rgb(17, 24, 39)".into(), 14.0));
+        let dir_attr = if contains_rtl(text) { " direction=\"rtl\" unicode-bidi=\"isolate\"" } else { "" };
+        body.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\"{dir_attr} font-family=\"sans-serif\" font-size=\"{:.0}\" fill=\"{color}\">{}</text>",
+            rect.x, rect.y + fsize, fsize, xml_escape(text)
+        ));
+    }
+
+    if !defs.is_empty() {
+        svg.push_str("<defs>");
+        svg.push_str(&defs);
+        svg.push_str("</defs>");
+    }
+    svg.push_str(&body);
     svg.push_str("</svg>");
     svg
 }
@@ -194,11 +252,22 @@ pub fn render_png_with_options(
                 w,
                 h,
                 x0.saturating_add(2),
-                y0.saturating_add(3),
-                x1.saturating_add(2).min(w),
-                y1.saturating_add(3).min(h),
+                y0.saturating_add(4),
+                x1.saturating_add(3).min(w),
+                y1.saturating_add(5).min(h),
                 radius,
-                with_op(Color { r: 15, g: 23, b: 42, a: 32 }),
+                with_op(Color { r: 15, g: 23, b: 42, a: 20 }),
+            );
+            blend_rounded_rect(
+                &mut fb,
+                w,
+                h,
+                x0.saturating_add(1),
+                y0.saturating_add(2),
+                x1.saturating_add(1).min(w),
+                y1.saturating_add(2).min(h),
+                radius,
+                with_op(Color { r: 15, g: 23, b: 42, a: 18 }),
             );
         }
 
@@ -211,11 +280,29 @@ pub fn render_png_with_options(
             blend_rect(&mut fb, w, h, x0, y0, x1, (y0 + 1).min(h), with_op(st.border_color));
             continue;
         }
+        if tag == sym::IFRAME {
+            blend_rounded_rect(
+                &mut fb, w, h, x0, y0, x1, y1, radius,
+                with_op(Color { r: 248, g: 250, b: 252, a: 255 }),
+            );
+            stroke_rect(&mut fb, w, h, x0, y0, x1, y1, with_op(Color { r: 100, g: 116, b: 139, a: 255 }));
+            let lbl = doc.get_attr(id, sym::TITLE).or_else(|| doc.get_attr(id, sym::SRC)).unwrap_or("iframe");
+            if x0 + 6 < w && y0 + 8 < h {
+                draw_ascii_text(
+                    &mut fb, w, h, x0 + 4, y0 + 4, &format!("[iframe] {lbl}"),
+                    with_op(Color { r: 71, g: 85, b: 105, a: 255 }), x1,
+                );
+            }
+            continue;
+        }
         if tag == sym::IMG {
             blend_rounded_rect(
                 &mut fb, w, h, x0, y0, x1, y1, radius,
                 with_op(Color { r: 241, g: 245, b: 249, a: 255 }),
             );
+            let lc = with_op(Color { r: 203, g: 213, b: 225, a: 255 });
+            draw_line(&mut fb, w, h, x0, y0, x1.saturating_sub(1), y1.saturating_sub(1), lc);
+            draw_line(&mut fb, w, h, x1.saturating_sub(1), y0, x0, y1.saturating_sub(1), lc);
             stroke_rect(&mut fb, w, h, x0, y0, x1, y1, with_op(Color { r: 148, g: 163, b: 184, a: 255 }));
             let alt = doc.get_attr(id, sym::ALT).unwrap_or("[img]");
             if !alt.is_empty() && x0 + 6 < w && y0 + 8 < h {
@@ -261,9 +348,11 @@ pub fn render_png_with_options(
                 if ty + 7 >= y1.min(h) {
                     break;
                 }
+                let is_rtl = contains_rtl(&line);
                 let lx = match st.text_align {
                     TextAlign::Center => x0 + avail_px.saturating_sub(line.len() * 6) / 2 + 4,
                     TextAlign::Right => x1.saturating_sub(line.len() * 6 + 4).max(x0 + 2),
+                    _ if is_rtl => x1.saturating_sub(line.len() * 6 + 4).max(x0 + 2),
                     _ => x0 + 4,
                 };
                 draw_ascii_text(&mut fb, w, h, lx, ty, &line, with_op(st.color), x1);
@@ -281,6 +370,18 @@ pub fn render_png_with_options(
             blend_rect(&mut fb, w, h, x0, y0, x0 + bw, y0 + bh, Color { r: 37, g: 99, b: 235, a: 230 });
             draw_ascii_text(&mut fb, w, h, x0 + 2, y0 + 2, ref_id, Color::WHITE, x0 + bw);
         }
+    }
+
+    for &(owner, is_after, ref text, rect) in &layout.pseudo_boxes {
+        let py = rect.y - y_off;
+        if py < 0.0 || py >= h as f32 || rect.x < 0.0 || rect.x >= w as f32 {
+            continue;
+        }
+        let color = if is_after { styles.after(owner) } else { styles.before(owner) }
+            .map(|s| s.color)
+            .unwrap_or(Color::BLACK);
+        let max_x = ((rect.x + rect.width) as usize).min(w);
+        draw_ascii_text(&mut fb, w, h, rect.x as usize, py as usize, text, color, max_x);
     }
 
     encode_png(w as u32, h as u32, &fb)
@@ -843,4 +944,89 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+fn contains_rtl(s: &str) -> bool {
+    s.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, c: Color) {
+    let mut x = x0 as isize;
+    let mut y = y0 as isize;
+    let ex = x1 as isize;
+    let ey = y1 as isize;
+    let dx = (ex - x).abs();
+    let dy = -(ey - y).abs();
+    let sx = if x < ex { 1 } else { -1 };
+    let sy = if y < ey { 1 } else { -1 };
+    let mut err = dx + dy;
+    for _ in 0..((w + h) * 2) {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            let idx = (y as usize * w + x as usize) * 4;
+            let a = c.a as f32 / 255.0;
+            let inv = 1.0 - a;
+            fb[idx] = (fb[idx] as f32 * inv + c.r as f32 * a) as u8;
+            fb[idx + 1] = (fb[idx + 1] as f32 * inv + c.g as f32 * a) as u8;
+            fb[idx + 2] = (fb[idx + 2] as f32 * inv + c.b as f32 * a) as u8;
+        }
+        if x == ex && y == ey {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutTree;
+    use nero_core::Viewport;
+    use nero_dom::parse_html;
+    use nero_style::{StyleEngine, Stylesheet};
+    use std::sync::Arc;
+
+    #[test]
+    fn svg_and_png_render_pseudo_clip_rtl_img_and_iframe() {
+        let css = Arc::new(Stylesheet::parse(
+            r#"
+            .box { width: 300px; height: 80px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,.2); }
+            .box::before { content: "TAG:"; color: #dc2626; }
+            "#,
+        ));
+        let doc = parse_html(
+            r#"<html><body>
+              <div class="box" dir="rtl">سلام دنیا</div>
+              <img src="/a.png" alt="Logo" width="80" height="40">
+              <iframe src="https://sub.test/embed" title="Widget" width="200" height="60"></iframe>
+            </body></html>"#,
+        );
+        let vp = Viewport::default();
+        let st = StyleEngine::compute(&doc, &[css], vp);
+        let lt = LayoutTree::compute(&doc, &st, vp);
+        let refs = HashMap::new();
+        let svg = render_svg(&doc, &st, &lt, &refs);
+        assert!(svg.contains("<clipPath id="));
+        assert!(svg.contains("direction=\"rtl\""));
+        assert!(svg.contains("TAG:"));
+        assert!(svg.contains("[iframe] Widget"));
+        assert!(svg.contains("<line "));
+
+        let png = render_png(&doc, &st, &lt, &refs);
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(png.len() > 200);
+    }
 }

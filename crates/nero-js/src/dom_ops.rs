@@ -124,6 +124,7 @@ pub struct HostBridge {
     pub idb_dirty: bool,
     pub cache_store: HashMap<String, JsonValue>,
     pub cache_dirty: bool,
+    pub frames: Vec<JsonValue>,
 }
 
 impl HostBridge {
@@ -534,6 +535,19 @@ impl HostBridge {
                     self.cache_dirty = true;
                 }
                 json!(removed)
+            }
+            "frameList" => json!(self.frames),
+            "frameInfo" => {
+                let target = s("url");
+                let fid = s("id");
+                self.frames
+                    .iter()
+                    .find(|f| {
+                        (!target.is_empty() && f.get("url").and_then(|v| v.as_str()) == Some(target))
+                            || (!fid.is_empty() && f.get("id").and_then(|v| v.as_str()) == Some(fid))
+                    })
+                    .cloned()
+                    .unwrap_or(JsonValue::Null)
             }
             "wsOpen" => {
                 let Some(handler) = self.net_handler.clone() else {

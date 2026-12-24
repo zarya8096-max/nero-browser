@@ -1,4 +1,4 @@
-# Chrome DevTools Protocol (CDP v1.3) Compatibility Matrix (`v0.4.0`)
+# Chrome DevTools Protocol (CDP v1.3) Compatibility Matrix (`v0.5.0`)
 
 Nero Browser exposes standard Chromium discovery endpoints and WebSocket JSON-RPC 2.0 sessions with **real-time concurrent event streaming** (non-blocking reader + writer tasks so `Fetch.requestPaused` → `Fetch.fulfillRequest` never deadlocks).
 
@@ -21,7 +21,7 @@ Nero Browser exposes standard Chromium discovery endpoints and WebSocket JSON-RP
 
 | Domain | Supported Methods & Real-Time Events |
 |---|---|
-| **Browser** | `getVersion` *(`@nero-browser-0.4.0`)*, `getBrowserContexts`, `getWindowForTarget`, `close` |
+| **Browser** | `getVersion` *(`@nero-browser-0.5.0`)*, `getBrowserContexts`, `getWindowForTarget`, `close` |
 | **Target** | `getTargets`, `getTargetInfo`, `createTarget`, `closeTarget`, `activateTarget`, `attachToTarget`, `detachFromTarget`, `setDiscoverTargets`, `setAutoAttach` *(`flatten: true` with `sessionId`)*, `createBrowserContext`, `disposeBrowserContext`, events: `targetCreated`, `targetDestroyed`, `attachedToTarget` |
 | **Page** | `enable`, `disable`, `navigate`, `reload`, `goBack`, `goForward`, `getNavigationHistory`, `navigateToHistoryEntry`, `getFrameTree` *(with child `<iframe>`s)*, `getResourceTree`, `getAppManifest`, `setBypassCSP`, `createIsolatedWorld`, `getLayoutMetrics`, `setDocumentContent`, `setLifecycleEventsEnabled`, `captureScreenshot` *(supports `fullPage`/`captureBeyondViewport`, rounded/shadowed PNG & SVG)*, `printToPDF` *(pure-Rust PDF 1.4 with Courier `<pre>`, tables, rules, `Page X of Y` footer)*, `addScriptToEvaluateOnNewDocument`, `removeScriptToEvaluateOnNewDocument`, `handleJavaScriptDialog`, `bringToFront`, events: `frameStartedLoading`, `frameNavigated`, `domContentEventFired`, `loadEventFired`, `frameStoppedLoading`, `javascriptDialogOpening` |
 | **DOM** | `enable`, `disable`, `getDocument`, `getFlattenedDocument`, `querySelector`, `querySelectorAll`, `getOuterHTML`, `setOuterHTML`, `getAttributes`, `setAttributeValue`, `getBoxModel`, `getContentQuads`, `scrollIntoViewIfNeeded`, `resolveNode`, `getNodeForLocation`, `focus`, `removeNode` |

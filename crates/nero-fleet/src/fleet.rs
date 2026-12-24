@@ -1,8 +1,8 @@
 use crate::bridge::ChromiumBridge;
 use crate::events::{BrowserEvent, FetchInterceptorHub, StoredResponseBody};
 use crate::tab::{
-    is_js_script_type, origin_of, ActionResult, AgentAction, HistoryEntry, Tab, TabInfo,
-    TabPayload, TabTier,
+    is_js_script_type, origin_of, ActionResult, AgentAction, ChildFrameData, HistoryEntry, Tab,
+    TabInfo, TabPayload, TabTier,
 };
 use nero_ax::{
     detect_access_gate, extract_article, extract_page_images, AXNode, AgentSnapshot, Article,
@@ -560,6 +560,7 @@ impl BrowserFleet {
         let mut sub_net_entries: Vec<(NetworkEntry, StoredResponseBody)> = Vec::new();
         let mut ordered_scripts: Vec<ScriptEntry> = Vec::new();
         let mut child_frames: Vec<(String, String)> = Vec::new();
+        let mut child_frame_docs: Vec<ChildFrameData> = Vec::new();
 
         if cfg.load_external_resources {
             if let Some(ref base) = base_url {
@@ -596,7 +597,19 @@ impl BrowserFleet {
                             }
                         }
                     } else if n.tag == nero_core::sym::IFRAME && child_frames.len() < cfg.max_iframes {
-                        if let Some(src) = doc.get_attr(id, nero_core::sym::SRC) {
+                        if let Some(srcdoc) = doc.get_attr_str(id, "srcdoc") {
+                            let fid = format!("frame-{}", child_frames.len() + 1);
+                            let ftitle = parse_html(srcdoc).title();
+                            let furl = "about:srcdoc".to_string();
+                            child_frames.push((fid.clone(), furl.clone()));
+                            child_frame_docs.push(ChildFrameData {
+                                id: fid,
+                                url: furl,
+                                origin: origin_of(&resp.final_url),
+                                title: ftitle,
+                                html: srcdoc.chars().take(65536).collect(),
+                            });
+                        } else if let Some(src) = doc.get_attr(id, nero_core::sym::SRC) {
                             if let Ok(abs) = base.join(src) {
                                 if matches!(abs.scheme(), "http" | "https") {
                                     child_frames.push((
@@ -625,6 +638,46 @@ impl BrowserFleet {
                     for (entry, body, text) in fetched_css {
                         let sheet = SharedStylesheetCache::global().get_or_parse(&text);
                         external_sheets.push(sheet);
+                        sub_net_entries.push((entry, body));
+                    }
+                }
+
+                // Fetch child `<iframe>` HTML documents concurrently (SSRF-checked)
+                let iframe_urls: Vec<String> = child_frames
+                    .iter()
+                    .filter(|(_, u)| u.starts_with("http://") || u.starts_with("https://"))
+                    .map(|(_, u)| u.clone())
+                    .collect();
+                if !iframe_urls.is_empty() {
+                    let fetched_frames = self
+                        .fetch_subresources(
+                            tab_id,
+                            iframe_urls,
+                            ResourceType::Document,
+                            &profile,
+                            &ctx.cookies,
+                            &headers,
+                        )
+                        .await;
+                    for (entry, body, text) in fetched_frames {
+                        let fid = child_frames
+                            .iter()
+                            .find(|(_, u)| u == &entry.url)
+                            .map(|(id, _)| id.clone())
+                            .unwrap_or_else(|| format!("frame-{}", child_frame_docs.len() + 1));
+                        let ftitle = parse_html(&text).title();
+                        let safe_html = if text.len() <= 128 * 1024 {
+                            text
+                        } else {
+                            String::new()
+                        };
+                        child_frame_docs.push(ChildFrameData {
+                            id: fid,
+                            origin: origin_of(&entry.url),
+                            url: entry.url.clone(),
+                            title: ftitle,
+                            html: safe_html,
+                        });
                         sub_net_entries.push((entry, body));
                     }
                 }
@@ -811,6 +864,18 @@ impl BrowserFleet {
                 let ss_clone = ss.clone();
                 let idb_init = ctx.get_origin_idb(&origin_key);
                 let cache_init = ctx.get_origin_caches(&origin_key);
+                let frames_init: Vec<serde_json::Value> = child_frame_docs
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "id": f.id,
+                            "url": f.url,
+                            "origin": f.origin,
+                            "title": f.title,
+                            "html": f.html,
+                        })
+                    })
+                    .collect();
                 let run_res = tokio::task::spawn_blocking(move || {
                     let sess = LiveJsSession::spawn(LiveJsInit {
                         doc: doc_clone,
@@ -820,6 +885,7 @@ impl BrowserFleet {
                         session_storage: ss_clone,
                         idb_store: idb_init,
                         cache_store: cache_init,
+                        frames: frames_init,
                         cookies_header: cookies_hdr,
                         external_sheets: sheets_for_js,
                         net_handler: Some(handler.clone()),
@@ -942,6 +1008,7 @@ impl BrowserFleet {
             t.scroll_x = updated_sx;
             t.scroll_y = updated_sy;
             t.child_frames = child_frames;
+            t.child_frame_docs = child_frame_docs;
             t.push_network(net_entry);
             t.push_response_body(doc_req_id, doc_body_stored);
             for (ne, sb) in sub_net_entries.into_iter().chain(js_nav_entries) {
@@ -2281,6 +2348,10 @@ impl BrowserFleet {
 
     pub fn child_frames(&self, tab_id: &str) -> Result<Vec<(String, String)>> {
         Ok(self.get_tab(tab_id)?.lock().child_frames.clone())
+    }
+
+    pub fn child_frame_docs(&self, tab_id: &str) -> Result<Vec<ChildFrameData>> {
+        Ok(self.get_tab(tab_id)?.lock().child_frame_docs.clone())
     }
 
     pub fn set_security_policy(&self, policy: SecurityPolicy) {

@@ -13,5 +13,6 @@ pub use nero_net::{
     RuleAction, SecurityPolicy,
 };
 pub use tab::{
-    ActionResult, AgentAction, FormSubmission, HistoryEntry, Tab, TabInfo, TabPayload, TabTier,
+    ActionResult, AgentAction, ChildFrameData, FormSubmission, HistoryEntry, Tab, TabInfo,
+    TabPayload, TabTier,
 };

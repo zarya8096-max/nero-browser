@@ -44,6 +44,7 @@ pub struct LiveJsInit {
     pub session_storage: HashMap<String, String>,
     pub idb_store: HashMap<String, serde_json::Value>,
     pub cache_store: HashMap<String, serde_json::Value>,
+    pub frames: Vec<serde_json::Value>,
     pub cookies_header: String,
     pub external_sheets: Vec<Arc<Stylesheet>>,
     pub net_handler: Option<Arc<dyn JsNetHandler>>,
@@ -169,6 +170,7 @@ impl LiveJsSession {
                     idb_dirty: false,
                     cache_store: init.cache_store,
                     cache_dirty: false,
+                    frames: init.frames,
                 }));
                 let base_url = Arc::new(Mutex::new(init.url));
                 rt.set_loader(
@@ -529,6 +531,7 @@ mod tests {
             session_storage: HashMap::new(),
             idb_store: HashMap::new(),
             cache_store: HashMap::new(),
+            frames: Vec::new(),
             cookies_header: String::new(),
             external_sheets: Vec::new(),
             net_handler: None,

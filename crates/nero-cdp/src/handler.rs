@@ -161,7 +161,7 @@ async fn execute_method(
             Ok(json!({
                 "protocolVersion": "1.3",
                 "product": prof.cdp_product_string(),
-                "revision": "@nero-browser-0.4.0",
+                "revision": "@nero-browser-0.5.0",
                 "userAgent": prof.user_agent,
                 "jsVersion": "QuickJS-NG-ES2023"
             }))
@@ -460,24 +460,45 @@ async fn execute_method(
         "Page.getFrameTree" => {
             let tid = require_tab()?;
             let info = fleet.tab_info(tid)?;
-            let child_frames: Vec<Value> = fleet
-                .child_frames(tid)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(fid, furl)| {
-                    json!({
-                        "frame": {
-                            "id": fid,
-                            "parentId": tid,
-                            "loaderId": "loader-sub",
-                            "url": furl,
-                            "mimeType": "text/html",
-                            "securityOrigin": furl
-                        },
-                        "childFrames": []
+            let frame_docs = fleet.child_frame_docs(tid).unwrap_or_default();
+            let child_frames: Vec<Value> = if !frame_docs.is_empty() {
+                frame_docs
+                    .into_iter()
+                    .map(|f| {
+                        json!({
+                            "frame": {
+                                "id": f.id,
+                                "parentId": tid,
+                                "loaderId": "loader-sub",
+                                "url": f.url,
+                                "name": f.title,
+                                "mimeType": "text/html",
+                                "securityOrigin": f.origin
+                            },
+                            "childFrames": []
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                fleet
+                    .child_frames(tid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(fid, furl)| {
+                        json!({
+                            "frame": {
+                                "id": fid,
+                                "parentId": tid,
+                                "loaderId": "loader-sub",
+                                "url": furl,
+                                "mimeType": "text/html",
+                                "securityOrigin": nero_fleet::tab::origin_of(&furl)
+                            },
+                            "childFrames": []
+                        })
+                    })
+                    .collect()
+            };
             Ok(json!({
                 "frameTree": {
                     "frame": {
@@ -485,7 +506,7 @@ async fn execute_method(
                         "loaderId": "loader-0",
                         "url": info.url,
                         "mimeType": "text/html",
-                        "securityOrigin": info.url
+                        "securityOrigin": nero_fleet::tab::origin_of(&info.url)
                     },
                     "childFrames": child_frames
                 }

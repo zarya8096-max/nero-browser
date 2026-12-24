@@ -458,7 +458,7 @@
     return __bytesToBase64(__utf8Enc.encode(String(body)));
   }
 
-  function fetch(input, init = {}) {
+  function __rawFetch(input, init = {}) {
     const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
     if (req.signal && req.signal.aborted) {
       return Promise.reject(req.signal.reason || new Error("AbortError"));
@@ -483,6 +483,30 @@
         headers: res.headers,
       }));
     });
+  }
+
+  let __swActive = null; // { scriptURL, scope, self, registration }
+  class ExtendableEvent extends Event {
+    constructor(type, init = {}) { super(type, init); this._promises = []; }
+    waitUntil(p) { if (p && typeof p.then === "function") this._promises.push(p); }
+  }
+  class FetchEvent extends ExtendableEvent {
+    constructor(type, init = {}) { super(type, init); this.request = init.request; this._responded = false; this._responsePromise = null; }
+    respondWith(p) { this._responded = true; this._responsePromise = Promise.resolve(p); }
+  }
+  function fetch(input, init = {}) {
+    const req = input instanceof Request ? new Request(input, init) : new Request(input, init);
+    if (__swActive) {
+      let absUrl = req.url;
+      try { absUrl = new URL(req.url, __call("env").url).href; } catch {}
+      if (absUrl.startsWith(__swActive.scope)) {
+        const absReq = absUrl === req.url ? req : new Request(absUrl, { method: req.method, headers: req.headers, body: req.body, signal: req.signal });
+        const ev = new FetchEvent("fetch", { request: absReq });
+        __swActive.self._dispatch(ev);
+        if (ev._responded && ev._responsePromise) return ev._responsePromise;
+      }
+    }
+    return __rawFetch(req);
   }
 
   class XMLHttpRequest {
@@ -845,6 +869,65 @@
       return root;
     }
     get shadowRoot() { return this._shadowRoot && this._shadowRoot.mode === "open" ? this._shadowRoot : null; }
+    get open() { return this.hasAttribute("open"); }
+    set open(v) { if (v) this.setAttribute("open", ""); else this.removeAttribute("open"); }
+    show() { this.setAttribute("open", ""); }
+    showModal() { this.setAttribute("open", ""); this.setAttribute("aria-modal", "true"); }
+    close(ret) {
+      if (ret !== undefined) this.returnValue = String(ret);
+      this.removeAttribute("open");
+      this.removeAttribute("aria-modal");
+      this.dispatchEvent(new Event("close"));
+    }
+    get content() {
+      if (!this._tplContent) {
+        const frag = new DocumentFragment();
+        const raw = this.innerHTML;
+        frag.innerHTML = raw;
+        frag.cloneNode = () => {
+          const d = document.createElement("div");
+          d.innerHTML = raw;
+          const out = new DocumentFragment();
+          out.innerHTML = raw;
+          out.textContent = d.textContent;
+          return out;
+        };
+        Object.defineProperty(this, "_tplContent", { value: frag, configurable: true, enumerable: false });
+      }
+      return this._tplContent;
+    }
+    _resolveFrameInfo() {
+      const rawSrc = this.getAttribute("src") || "";
+      let abs = rawSrc;
+      try { if (rawSrc) abs = new URL(rawSrc, __call("env").url).href; } catch {}
+      const info = __call("frameInfo", { url: abs });
+      if (info) return info;
+      const sd = this.getAttribute("srcdoc");
+      if (sd !== null && sd !== undefined) {
+        return { url: "about:srcdoc", origin: __call("env").origin, title: "", html: sd };
+      }
+      return { url: abs || "about:blank", origin: "", title: "", html: "" };
+    }
+    get contentDocument() {
+      if (this.tagName !== "IFRAME") return null;
+      const info = this._resolveFrameInfo();
+      return new DOMParser().parseFromString(info.html || "", "text/html");
+    }
+    get contentWindow() {
+      if (this.tagName !== "IFRAME") return null;
+      const selfEl = this;
+      const info = this._resolveFrameInfo();
+      return {
+        location: { href: info.url, origin: info.origin },
+        get document() { return selfEl.contentDocument; },
+        postMessage(data, targetOrigin = "*") {
+          if (targetOrigin !== "*" && info.origin && targetOrigin !== info.origin) return;
+          Promise.resolve().then(() => {
+            window.dispatchEvent(new MessageEvent("message", { data: structuredClone(data), origin: info.origin || __call("env").origin, source: selfEl }));
+          });
+        },
+      };
+    }
     checkValidity() {
       if (this.hasAttribute("required") && !String(this.value || "").trim()) return false;
       return true;
@@ -869,6 +952,10 @@
       const prep = __call("clickPrep", { id: this.__domNodeId });
       if (prep && prep.onclick) {
         try { (0, eval)(prep.onclick); } catch (e) { __call("console", { level: "error", text: String(e) }); }
+      }
+      if (this.tagName === "SUMMARY" && this.parentElement && this.parentElement.tagName === "DETAILS") {
+        this.parentElement.open = !this.parentElement.open;
+        this.parentElement.dispatchEvent(new Event("toggle"));
       }
       this.dispatchEvent(new Event("click", { bubbles: true, cancelable: true }));
     }
@@ -1153,11 +1240,60 @@
       readText: () => Promise.resolve(__clipboardText),
     },
     serviceWorker: {
-      controller: null,
-      ready: new Promise(() => {}),
-      register: () => Promise.resolve({ scope: __call("env").origin + "/", active: null, installing: null, waiting: null, update: () => Promise.resolve(), unregister: () => Promise.resolve(true), addEventListener() {} }),
-      getRegistration: () => Promise.resolve(undefined),
-      getRegistrations: () => Promise.resolve([]),
+      get controller() {
+        if (!__swActive) return null;
+        return {
+          scriptURL: __swActive.scriptURL,
+          state: "activated",
+          postMessage(data) {
+            Promise.resolve().then(() => {
+              __swActive.self._dispatch(new MessageEvent("message", { data: structuredClone(data), origin: __call("env").origin }));
+            });
+          },
+        };
+      },
+      get ready() {
+        return __swActive ? Promise.resolve(__swActive.registration) : new Promise(() => {});
+      },
+      async register(scriptURL, opts = {}) {
+        const baseUrl = __call("env").url;
+        const absUrl = new URL(String(scriptURL), baseUrl).href;
+        const scopeUrl = opts && opts.scope ? new URL(String(opts.scope), baseUrl).href : new URL("./", absUrl).href;
+        const resp = await __rawFetch(absUrl);
+        if (!resp.ok) throw new TypeError("ServiceWorker script fetch failed: " + resp.status);
+        const code = await resp.text();
+        const listeners = new Map();
+        const swSelf = {
+          location: { href: absUrl, origin: new URL(absUrl).origin },
+          addEventListener(t, fn) { const a = listeners.get(t) || []; a.push(fn); listeners.set(t, a); },
+          removeEventListener(t, fn) { listeners.set(t, (listeners.get(t) || []).filter(f => f !== fn)); },
+          _dispatch(ev) { for (const fn of (listeners.get(ev.type) || [])) { try { fn.call(swSelf, ev); } catch (e) { __call("console", { level: "error", text: String(e) }); } } },
+          skipWaiting: () => Promise.resolve(),
+          clients: { claim: () => Promise.resolve(), matchAll: () => Promise.resolve([]) },
+        };
+        const registration = {
+          scope: scopeUrl,
+          active: { scriptURL: absUrl, state: "activated" },
+          installing: null,
+          waiting: null,
+          update: () => Promise.resolve(),
+          unregister: () => { if (__swActive && __swActive.scope === scopeUrl) __swActive = null; return Promise.resolve(true); },
+          addEventListener() {},
+        };
+        swSelf.registration = registration;
+        const runner = new Function("self", "caches", "fetch", "Response", "Request", "Headers", "URL", "console", "registration", "clients", "skipWaiting", "location", "ExtendableEvent", "FetchEvent", code);
+        runner(swSelf, caches, __rawFetch, Response, Request, Headers, URL, console, registration, swSelf.clients, swSelf.skipWaiting, swSelf.location, ExtendableEvent, FetchEvent);
+        const inst = new ExtendableEvent("install");
+        swSelf._dispatch(inst);
+        if (inst._promises.length) await Promise.all(inst._promises);
+        const act = new ExtendableEvent("activate");
+        swSelf._dispatch(act);
+        if (act._promises.length) await Promise.all(act._promises);
+        __swActive = { scriptURL: absUrl, scope: scopeUrl, self: swSelf, registration };
+        return registration;
+      },
+      getRegistration: () => Promise.resolve(__swActive ? __swActive.registration : undefined),
+      getRegistrations: () => Promise.resolve(__swActive ? [__swActive.registration] : []),
       addEventListener() {},
       removeEventListener() {},
     },
@@ -1988,7 +2124,6 @@
     self: window,
     top: window,
     parent: window,
-    frames: window,
     document,
     navigator,
     location,
@@ -2074,5 +2209,13 @@
       removeEventListener() {},
     },
     getSelection: () => ({ rangeCount: 0, anchorNode: null, focusNode: null, toString: () => "", removeAllRanges() {}, addRange() {} }),
+  });
+  Object.defineProperty(globalThis, "frames", {
+    configurable: true,
+    get() { return document.querySelectorAll("iframe").map((el) => el.contentWindow); },
+  });
+  Object.defineProperty(globalThis, "length", {
+    configurable: true,
+    get() { return document.querySelectorAll("iframe").length; },
   });
 })();

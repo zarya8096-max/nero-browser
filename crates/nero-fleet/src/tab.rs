@@ -77,6 +77,15 @@ pub struct HistoryEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildFrameData {
+    pub id: String,
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    pub html: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: String,
     pub context_id: String,
@@ -198,6 +207,7 @@ pub struct Tab {
     pub init_scripts: Vec<(String, String)>,
     pub dialogs: Vec<JsDialog>,
     pub child_frames: Vec<(String, String)>,
+    pub child_frame_docs: Vec<ChildFrameData>,
     pub live_js: Option<LiveJsSession>,
     pub js_bindings: Vec<String>,
     pub last_js_seq: u64,
@@ -237,6 +247,7 @@ impl Tab {
             init_scripts: Vec::new(),
             dialogs: Vec::new(),
             child_frames: Vec::new(),
+            child_frame_docs: Vec::new(),
             live_js: None,
             js_bindings: Vec::new(),
             last_js_seq: 0,

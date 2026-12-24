@@ -537,6 +537,7 @@ pub(crate) fn take_bridge(host: &mut JsHostState<'_>) -> HostBridge {
         idb_dirty: false,
         cache_store: HashMap::new(),
         cache_dirty: false,
+        frames: Vec::new(),
     }
 }
 

@@ -816,6 +816,13 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
         st.cursor = p.cursor.clone();
         st.custom_props = p.custom_props.clone();
     }
+    if let Some(dir) = doc.get_attr_str(id, "dir") {
+        if dir.eq_ignore_ascii_case("rtl") {
+            st.text_align = TextAlign::Right;
+        } else if dir.eq_ignore_ascii_case("ltr") {
+            st.text_align = TextAlign::Left;
+        }
+    }
 
     st.display = match tag {
         sym::HEAD | sym::TITLE | sym::META | sym::LINK | sym::STYLE | sym::SCRIPT

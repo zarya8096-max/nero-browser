@@ -187,12 +187,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let listener = TcpListener::bind(&addr).await?;
 
-            tracing::info!("Nero Browser v0.4 listening on http://{addr}");
+            tracing::info!("Nero Browser v0.5 listening on http://{addr}");
             tracing::info!("  Dashboard : http://{addr}/");
             tracing::info!("  CDP v1.3  : ws://{addr}/devtools/browser  (HTTP: http://{addr}/json/version)");
             tracing::info!("  REST API  : http://{addr}/v1/tabs");
             tracing::info!("  HTTP MCP  : http://{addr}/mcp");
-            tracing::info!("  Engine    : Live QuickJS-NG ES2023+ & ESM | IndexedDB/Cache/WS | Ring WebCrypto | Flex/Grid/Pseudo");
+            tracing::info!("  Engine    : Live QuickJS-NG & ESM | ServiceWorker | Iframes | IndexedDB/Cache/WS | Ring WebCrypto | RTL/Clip/Pseudo");
             tracing::info!("  Security  : block_private_ips={block_private_ips} | auth={}", auth_token.is_some());
             let effective_budget_mb = budget.max_bytes / (1024 * 1024);
             tracing::info!("  RAM Limit : {effective_budget_mb} MB{} (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, LiveJS<={max_live_js})", if max_memory_mb == 0 { " (auto-adaptive)" } else { "" });
