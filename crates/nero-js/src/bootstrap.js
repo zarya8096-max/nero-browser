@@ -337,7 +337,20 @@
   }
 
   class FormData {
-    constructor() { this._entries = []; }
+    constructor(form) {
+      this._entries = [];
+      if (form && form.__domNodeId !== undefined && typeof form.querySelectorAll === "function") {
+        for (const el of form.querySelectorAll("input, select, textarea")) {
+          const name = el.getAttribute("name");
+          if (!name || el.disabled) continue;
+          const ty = String(el.getAttribute("type") || "").toLowerCase();
+          if ((ty === "checkbox" || ty === "radio") && !el.checked) continue;
+          if (ty === "submit" || ty === "button" || ty === "reset" || ty === "file") continue;
+          const val = (ty === "checkbox" || ty === "radio") ? (el.value || "on") : (el.value ?? "");
+          this._entries.push([name, val]);
+        }
+      }
+    }
     append(k, v) { this._entries.push([String(k), v]); }
     set(k, v) {
       const ks = String(k);
@@ -570,10 +583,23 @@
 
   function __parseStyleString(raw) {
     const map = {};
-    for (const part of String(raw || "").split(";")) {
+    const s = String(raw || "");
+    let start = 0, quote = null, pdepth = 0;
+    for (let i = 0; i <= s.length; i++) {
+      const ch = s[i];
+      if (i < s.length) {
+        if (quote) { if (ch === quote) quote = null; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === "(") { pdepth++; continue; }
+        if (ch === ")") { pdepth = Math.max(0, pdepth - 1); continue; }
+        if (ch !== ";" || pdepth > 0) continue;
+      }
+      const part = s.slice(start, i);
+      start = i + 1;
       const idx = part.indexOf(":");
       if (idx === -1) continue;
-      const k = part.slice(0, idx).trim().toLowerCase();
+      const rawK = part.slice(0, idx).trim();
+      const k = rawK.startsWith("--") ? rawK : rawK.toLowerCase();
       const v = part.slice(idx + 1).trim();
       if (k) map[k] = v;
     }
@@ -802,8 +828,27 @@
     getClientRects() { return [this.getBoundingClientRect()]; }
     get offsetWidth() { return Math.round(this.getBoundingClientRect().width); }
     get offsetHeight() { return Math.round(this.getBoundingClientRect().height); }
+    get offsetLeft() { return Math.round(this.getBoundingClientRect().left); }
+    get offsetTop() { return Math.round(this.getBoundingClientRect().top); }
     get clientWidth() { return this.offsetWidth; }
     get clientHeight() { return this.offsetHeight; }
+    get scrollWidth() { return Math.round(this.getBoundingClientRect().scrollWidth || this.offsetWidth); }
+    get scrollHeight() { return Math.round(this.getBoundingClientRect().scrollHeight || this.offsetHeight); }
+    attachShadow(init = {}) {
+      const mode = init && init.mode === "closed" ? "closed" : "open";
+      const root = new DocumentFragment();
+      root.mode = mode;
+      root.host = this;
+      root.querySelector = (s) => this.querySelector(s);
+      root.querySelectorAll = (s) => this.querySelectorAll(s);
+      Object.defineProperty(this, "_shadowRoot", { value: root, configurable: true, enumerable: false });
+      return root;
+    }
+    get shadowRoot() { return this._shadowRoot && this._shadowRoot.mode === "open" ? this._shadowRoot : null; }
+    checkValidity() {
+      if (this.hasAttribute("required") && !String(this.value || "").trim()) return false;
+      return true;
+    }
     addEventListener(type, fn, opts) { __addListener(this.__domNodeId, String(type), fn, opts); }
     removeEventListener(type, fn) { __removeListener(this.__domNodeId, String(type), fn); }
     dispatchEvent(ev) {
@@ -888,8 +933,88 @@
     }
   }
 
-  class ResizeObserver { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} }
-  class IntersectionObserver { constructor(cb) { this._cb = cb; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
+  class ResizeObserver {
+    constructor(cb) { this._cb = cb; this._targets = new Set(); }
+    observe(target) {
+      if (!target || target.__domNodeId === undefined) return;
+      this._targets.add(target);
+      Promise.resolve().then(() => {
+        if (!this._targets.has(target)) return;
+        const r = target.getBoundingClientRect();
+        try {
+          this._cb([{ target, contentRect: r, borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }], contentBoxSize: [{ inlineSize: r.width, blockSize: r.height }] }], this);
+        } catch (e) { __call("console", { level: "error", text: String(e) }); }
+      });
+    }
+    unobserve(target) { this._targets.delete(target); }
+    disconnect() { this._targets.clear(); }
+  }
+
+  class IntersectionObserver {
+    constructor(cb) { this._cb = cb; this._targets = new Set(); }
+    observe(target) {
+      if (!target || target.__domNodeId === undefined) return;
+      this._targets.add(target);
+      Promise.resolve().then(() => {
+        if (!this._targets.has(target)) return;
+        const r = target.getBoundingClientRect();
+        const env = __call("env");
+        const isIntersecting = r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < env.width && r.top < env.height;
+        try {
+          this._cb([{
+            target,
+            isIntersecting,
+            intersectionRatio: isIntersecting ? 1 : 0,
+            boundingClientRect: r,
+            intersectionRect: isIntersecting ? r : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 },
+            rootBounds: { x: 0, y: 0, width: env.width, height: env.height, top: 0, left: 0, right: env.width, bottom: env.height },
+            time: performance.now(),
+          }], this);
+        } catch (e) { __call("console", { level: "error", text: String(e) }); }
+      });
+    }
+    unobserve(target) { this._targets.delete(target); }
+    disconnect() { this._targets.clear(); }
+    takeRecords() { return []; }
+  }
+
+  const __customEls = new Map();
+  const __customWaiters = new Map();
+  const customElements = {
+    define(name, ctor) {
+      const k = String(name).toLowerCase();
+      __customEls.set(k, ctor);
+      const waiters = __customWaiters.get(k);
+      if (waiters) { for (const w of waiters) w(ctor); __customWaiters.delete(k); }
+    },
+    get(name) { return __customEls.get(String(name).toLowerCase()); },
+    upgrade() {},
+    whenDefined(name) {
+      const k = String(name).toLowerCase();
+      if (__customEls.has(k)) return Promise.resolve(__customEls.get(k));
+      return new Promise((res) => {
+        const arr = __customWaiters.get(k) || [];
+        arr.push(res);
+        __customWaiters.set(k, arr);
+      });
+    },
+  };
+
+  class MessageEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data;
+      this.origin = init.origin || "";
+      this.source = init.source || null;
+    }
+  }
+
+  function postMessage(data, targetOrigin = "*") {
+    const origin = __call("env").origin;
+    Promise.resolve().then(() => {
+      window.dispatchEvent(new MessageEvent("message", { data, origin, source: window }));
+    });
+  }
 
   // ---------- Storage Proxy ----------
   function __makeStorage(kind) {
@@ -1074,6 +1199,19 @@
       for (let i = 0; i < u8.length && i < bytes.length; i++) u8[i] = bytes[i];
       return arr;
     },
+    subtle: {
+      async digest(algorithm, data) {
+        const algo = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || "";
+        const u8 = data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : ArrayBuffer.isView(data)
+            ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            : __utf8Enc.encode(String(data ?? ""));
+        const res = __call("cryptoDigest", { algo, dataB64: __bytesToBase64(u8) });
+        if (!res || !res.ok) throw new Error((res && res.error) || "digest failed");
+        return __base64ToBytes(res.b64).buffer;
+      },
+    },
   };
 
   const performance = {
@@ -1093,14 +1231,31 @@
 
   function matchMedia(query) {
     const q = String(query || "").toLowerCase();
+    const env = __call("env");
+    const w = env.width;
+    const h = env.height;
     let matches = false;
-    const w = __call("env").width;
-    const minM = q.match(/min-width\s*:\s*(\d+)px/);
-    const maxM = q.match(/max-width\s*:\s*(\d+)px/);
-    if (minM || maxM) {
-      matches = (!minM || w >= Number(minM[1])) && (!maxM || w <= Number(maxM[1]));
+    const minW = q.match(/min-width\s*:\s*(\d+)px/);
+    const maxW = q.match(/max-width\s*:\s*(\d+)px/);
+    const minH = q.match(/min-height\s*:\s*(\d+)px/);
+    const maxH = q.match(/max-height\s*:\s*(\d+)px/);
+    if (minW || maxW || minH || maxH) {
+      matches = (!minW || w >= Number(minW[1]))
+        && (!maxW || w <= Number(maxW[1]))
+        && (!minH || h >= Number(minH[1]))
+        && (!maxH || h <= Number(maxH[1]));
+    } else if (q.includes("prefers-color-scheme: dark")) {
+      matches = !!env.prefersDark;
     } else if (q.includes("prefers-color-scheme: light")) {
-      matches = true;
+      matches = !env.prefersDark;
+    } else if (q.includes("orientation: landscape")) {
+      matches = w >= h;
+    } else if (q.includes("orientation: portrait")) {
+      matches = h > w;
+    } else if (q.trim() === "print") {
+      matches = !!env.printMedia;
+    } else if (q.trim() === "screen") {
+      matches = !env.printMedia;
     }
     return {
       media: query,
@@ -1176,6 +1331,20 @@
       }
       globalThis.__neroFlushMutations();
     }
+  };
+
+  globalThis.__neroDispatchDomEvent = function (nodeId, type, init) {
+    const el = __wrapNode(nodeId);
+    if (!el) return true;
+    const ev = new Event(String(type), Object.assign({ bubbles: true, cancelable: true }, init || {}));
+    return el.dispatchEvent(ev);
+  };
+
+  globalThis.__neroRegisterBinding = function (name) {
+    const bn = String(name);
+    globalThis[bn] = function (payload) {
+      __call("bindingCall", { name: bn, payload: String(payload ?? "") });
+    };
   };
 
   globalThis.__neroDispatchLifecycle = function (kind) {
@@ -1284,5 +1453,8 @@
     ResizeObserver,
     IntersectionObserver,
     DOMParser,
+    MessageEvent,
+    customElements,
+    postMessage,
   });
 })();

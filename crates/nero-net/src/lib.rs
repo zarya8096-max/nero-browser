@@ -3,6 +3,7 @@ pub mod client;
 pub mod cookies;
 pub mod images;
 pub mod inflate;
+pub mod profile_store;
 pub mod proxy;
 pub mod search;
 pub mod ssrf;
@@ -22,6 +23,7 @@ pub use images::{
 pub use inflate::{
     decompress_brotli, decompress_deflate, decompress_gzip, decompress_zlib, decompress_zstd,
 };
+pub use profile_store::{encode_multipart_form, PersistedProfile, ProfileStore};
 pub use proxy::{ProxyConfig, ProxyScheme};
 pub use search::{search_web, WebSearchResult};
 pub use ssrf::{is_public_ip, resolve_and_validate, SecurityPolicy};

@@ -59,6 +59,7 @@ impl CookieJar {
         let mut has_max_age = false;
         let mut http_only = false;
         let mut secure = false;
+        let mut domain_is_explicit_empty = true;
         let mut same_site = "Lax".to_string();
 
         for attr in parts {
@@ -71,6 +72,7 @@ impl CookieJar {
                 let v = v.trim();
                 match k.as_str() {
                     "domain" => {
+                        domain_is_explicit_empty = false;
                         domain = v.trim_start_matches('.').to_ascii_lowercase();
                     }
                     "path" => {
@@ -92,7 +94,11 @@ impl CookieJar {
                         }
                     }
                     "samesite" => {
-                        same_site = v.to_string();
+                        same_site = match v.to_ascii_lowercase().as_str() {
+                            "strict" => "Strict".into(),
+                            "none" => "None".into(),
+                            _ => "Lax".into(),
+                        };
                     }
                     _ => {}
                 }
@@ -103,6 +109,15 @@ impl CookieJar {
                     _ => {}
                 }
             }
+        }
+
+        // RFC 6265bis cookie prefix enforcement (`__Secure-`, `__Host-`)
+        let is_https = url.scheme().eq_ignore_ascii_case("https");
+        if name.starts_with("__Secure-") && (!is_https || !secure) {
+            return;
+        }
+        if name.starts_with("__Host-") && (!is_https || !secure || !domain_is_explicit_empty || path != "/") {
+            return;
         }
 
         self.set_cookie(Cookie {
@@ -178,6 +193,24 @@ impl CookieJar {
     pub fn clear(&self) {
         self.cookies.write().clear();
     }
+
+    /// Exports non-expired cookies (for `--profile-dir` persistence).
+    pub fn export_all(&self) -> Vec<Cookie> {
+        let now = Utc::now().timestamp();
+        self.cookies
+            .read()
+            .iter()
+            .filter(|c| c.expires.map(|e| e > now).unwrap_or(true))
+            .cloned()
+            .collect()
+    }
+
+    /// Imports persisted cookies (skipping expired entries).
+    pub fn import_all(&self, cookies: Vec<Cookie>) {
+        for c in cookies {
+            self.set_cookie(c);
+        }
+    }
 }
 
 fn path_matches(req_path: &str, cookie_path: &str) -> bool {
@@ -248,5 +281,16 @@ mod tests {
             "keep=1; Path=/app; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Max-Age=3600",
         );
         assert_eq!(jar.cookie_header_for(&u_app, true), "keep=1");
+
+        // RFC 6265bis __Secure- and __Host- enforcement
+        let u_http = Url::parse("http://example.com/").unwrap();
+        let u_root = Url::parse("https://example.com/").unwrap();
+        jar.parse_set_cookie(&u_http, "__Secure-a=1; Secure");
+        jar.parse_set_cookie(&u_root, "__Secure-b=1"); // missing Secure
+        jar.parse_set_cookie(&u_root, "__Host-c=1; Secure; Path=/app"); // non-root path
+        jar.parse_set_cookie(&u_root, "__Host-d=1; Secure; Domain=example.com; Path=/"); // explicit Domain
+        jar.parse_set_cookie(&u_root, "__Host-ok=yes; Secure; Path=/");
+        let hdr = jar.cookie_header_for(&u_root, true);
+        assert_eq!(hdr, "__Host-ok=yes");
     }
 }

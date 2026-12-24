@@ -45,6 +45,7 @@ pub fn build_app_with_options(
         .route("/v1/memory", get(memory_report))
         .route("/v1/security", get(get_security_policy).post(set_security_policy))
         .route("/v1/proxy", post(set_proxy))
+        .route("/v1/profile/save", post(save_profile))
         .route("/v1/freeze-idle", post(freeze_idle))
         .route("/v1/contexts", get(list_contexts).post(create_context))
         .route("/v1/contexts/:id", delete(dispose_context))
@@ -178,6 +179,13 @@ async fn set_proxy(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.fleet.set_proxy(req.url.clone()).map_err(api_err)?;
     Ok(Json(json!({ "ok": true, "proxy": req.url })))
+}
+
+async fn save_profile(
+    State(st): State<AppState>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.fleet.save_profile().map_err(api_err)?;
+    Ok(Json(json!({ "saved": true })))
 }
 
 #[derive(Deserialize)]

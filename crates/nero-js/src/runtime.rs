@@ -1,16 +1,20 @@
 use crate::dom_ops::HostBridge;
 pub use crate::dom_ops::{ConsoleEntry, JsDialog, JsNetHandler, JsNetRequest, JsNetResponse};
 use crate::value::CdpRemoteObject;
+use base64::Engine;
 use nero_core::BrowserProfile;
 use nero_dom::Document;
 use nero_style::Stylesheet;
-use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime, Value};
+use parking_lot::Mutex;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Module, Runtime, Value};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use url::Url;
 
 const BOOTSTRAP_JS: &str = include_str!("bootstrap.js");
 
@@ -57,6 +61,25 @@ pub struct EvalResult {
 pub struct ScriptEntry {
     pub source: String,
     pub origin: String,
+    pub is_module: bool,
+}
+
+impl ScriptEntry {
+    pub fn classic(source: impl Into<String>, origin: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            origin: origin.into(),
+            is_module: false,
+        }
+    }
+
+    pub fn module(source: impl Into<String>, origin: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            origin: origin.into(),
+            is_module: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,10 +89,10 @@ pub struct ScriptRunReport {
     pub dialogs: Vec<JsDialog>,
     pub navigated_to: Option<String>,
     pub fetches: usize,
+    pub bindings: Vec<(String, String)>,
 }
 
-/// Mutable browser-tab state bridged into the pooled QuickJS-NG runtime during script execution.
-/// Dropped immediately after execution so idle tabs retain **ZERO** JS heap memory.
+/// Mutable browser-tab state bridged into the QuickJS-NG runtime during script execution.
 pub struct JsHostState<'a> {
     pub doc: &'a mut Document,
     pub url: &'a mut String,
@@ -91,7 +114,6 @@ pub struct JsHostState<'a> {
 }
 
 impl<'a> JsHostState<'a> {
-    /// Convenience constructor for tests and direct callers needing default options.
     pub fn simple(
         doc: &'a mut Document,
         url: &'a mut String,
@@ -121,13 +143,125 @@ impl<'a> JsHostState<'a> {
     }
 }
 
-/// Standards-compliant QuickJS-NG (ES2023+) pooled browser JavaScript engine.
-///
-/// Supports `class`/`#private`, `async`/`await`, real `Promise` microtasks, `RegExp`, `Proxy`,
-/// `Reflect`, `Symbol`, `BigInt`, `TypedArray`, `WeakMap`/`WeakSet`, `eval`, `Function`, full
-/// Chromium DOM/BOM, `fetch()`, `XMLHttpRequest`, `MutationObserver`, `Event` bubbling, `style`
-/// proxy, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `crypto`, `history`, timers, and
-/// uncatchable memory + wall-clock interrupt sandboxing.
+/// ES module specifier resolver supporting HTTP(S), relative paths, and `data:` URLs.
+pub(crate) struct HttpModuleResolver {
+    pub fallback_base: Arc<Mutex<String>>,
+}
+
+impl Resolver for HttpModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        if name.starts_with("http://") || name.starts_with("https://") || name.starts_with("data:") {
+            return Ok(name.to_string());
+        }
+        let base_str = if base.starts_with("http://") || base.starts_with("https://") {
+            base.to_string()
+        } else {
+            self.fallback_base.lock().clone()
+        };
+        if let Ok(base_url) = Url::parse(&base_str) {
+            if let Ok(joined) = base_url.join(name) {
+                if matches!(joined.scheme(), "http" | "https") {
+                    return Ok(joined.to_string());
+                }
+            }
+        }
+        Err(rquickjs::Error::new_resolving(base, name))
+    }
+}
+
+/// ES module loader fetching modules through the live `JsNetHandler` (with JSON attribute support).
+pub(crate) struct HttpModuleLoader {
+    pub bridge: Rc<RefCell<HostBridge>>,
+    pub cache: HashMap<String, String>,
+}
+
+impl Loader for HttpModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        let is_json = attributes
+            .and_then(|a| a.get_type().ok().flatten())
+            .map(|t| t.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+
+        let raw_source = if let Some(cached) = self.cache.get(name) {
+            cached.clone()
+        } else if let Some(rest) = name.strip_prefix("data:") {
+            let src = decode_data_module(rest)
+                .ok_or_else(|| rquickjs::Error::new_loading_message(name, "invalid data: module"))?;
+            self.cache.insert(name.to_string(), src.clone());
+            src
+        } else {
+            let (handler, allowed) = {
+                let mut b = self.bridge.borrow_mut();
+                if b.fetch_count >= b.max_fetches {
+                    (None, false)
+                } else {
+                    b.fetch_count += 1;
+                    (b.net_handler.clone(), true)
+                }
+            };
+            if !allowed {
+                return Err(rquickjs::Error::new_loading_message(name, "module fetch budget exceeded"));
+            }
+            let Some(h) = handler else {
+                return Err(rquickjs::Error::new_loading_message(name, "no network handler for module"));
+            };
+            let resp = h
+                .fetch(JsNetRequest {
+                    url: name.to_string(),
+                    method: "GET".into(),
+                    headers: vec![("Accept".into(), "*/*".into())],
+                    body: None,
+                    is_xhr: false,
+                })
+                .map_err(|e| rquickjs::Error::new_loading_message(name, e))?;
+            if resp.status >= 400 {
+                return Err(rquickjs::Error::new_loading_message(
+                    name,
+                    format!("HTTP {}", resp.status),
+                ));
+            }
+            let src = String::from_utf8_lossy(&resp.body).into_owned();
+            if src.len() > 1024 * 1024 {
+                return Err(rquickjs::Error::new_loading_message(name, "module exceeds 1 MiB cap"));
+            }
+            self.cache.insert(name.to_string(), src.clone());
+            src
+        };
+
+        let source = if is_json || name.ends_with(".json") {
+            format!("export default {raw_source};")
+        } else {
+            raw_source
+        };
+        Module::declare(ctx.clone(), name, source)
+    }
+}
+
+fn decode_data_module(rest: &str) -> Option<String> {
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.ends_with(";base64") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        let decoded: Vec<u8> = percent_encoding::percent_decode_str(payload).collect();
+        Some(String::from_utf8_lossy(&decoded).into_owned())
+    }
+}
+
+/// Standards-compliant QuickJS-NG (ES2023+) pooled browser JavaScript engine with ES Modules.
 pub struct JsRuntime;
 
 impl JsRuntime {
@@ -141,9 +275,9 @@ impl JsRuntime {
         source: &str,
     ) -> EvalResult {
         let opts = host.options.clone();
-        let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms.max(50));
-        let interrupted = Rc::new(RefCell::new(false));
-        let intr_flag = Rc::clone(&interrupted);
+        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_millis(opts.timeout_ms.max(50))));
+        let interrupted = Arc::new(Mutex::new(false));
+        let (dl_c, intr_c) = (Arc::clone(&deadline), Arc::clone(&interrupted));
 
         let Ok(rt) = Runtime::new() else {
             return EvalResult {
@@ -158,8 +292,8 @@ impl JsRuntime {
         rt.set_memory_limit(opts.memory_limit_bytes.max(4 * 1024 * 1024));
         rt.set_max_stack_size(opts.max_stack_bytes.max(128 * 1024));
         rt.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
-                *intr_flag.borrow_mut() = true;
+            if Instant::now() >= *dl_c.lock() {
+                *intr_c.lock() = true;
                 true
             } else {
                 false
@@ -178,19 +312,29 @@ impl JsRuntime {
         };
 
         let bridge = Rc::new(RefCell::new(take_bridge(host)));
+        let base_url = Arc::new(Mutex::new(bridge.borrow().url.clone()));
+        rt.set_loader(
+            HttpModuleResolver {
+                fallback_base: Arc::clone(&base_url),
+            },
+            HttpModuleLoader {
+                bridge: Rc::clone(&bridge),
+                cache: HashMap::new(),
+            },
+        );
+
         let (result, exception) = ctx.with(|ctx| {
             if let Err(e) = install_bridge(&ctx, &bridge) {
                 return (CdpRemoteObject::undefined(), Some(e));
             }
             for init in init_scripts {
                 let _ = ctx.eval::<(), _>(init.as_str()).catch(&ctx);
-                drain_jobs(&rt, &ctx, opts.max_timer_steps);
+                drain_jobs(&ctx, opts.max_timer_steps);
             }
             let eval_res = ctx.eval::<Value<'_>, _>(source).catch(&ctx);
             match eval_res {
                 Ok(mut val) => {
-                    // Drain Promise microtasks, timers, and MutationObservers
-                    drain_jobs(&rt, &ctx, opts.max_timer_steps);
+                    drain_jobs(&ctx, opts.max_timer_steps);
                     if opts.await_promise && val.is_promise() {
                         if let Some(p) = val.as_promise() {
                             if let Ok(resolved) = p.clone().finish::<Value<'_>>().catch(&ctx) {
@@ -202,15 +346,14 @@ impl JsRuntime {
                                 );
                             }
                         }
-                        drain_jobs(&rt, &ctx, opts.max_timer_steps);
+                        drain_jobs(&ctx, opts.max_timer_steps);
                     }
-                    let obj = format_value(&ctx, val);
-                    (obj, None)
+                    (format_value(&ctx, val), None)
                 }
-                Err(err) => {
-                    let msg = format_caught_error(err, *interrupted.borrow());
-                    (CdpRemoteObject::undefined(), Some(msg))
-                }
+                Err(err) => (
+                    CdpRemoteObject::undefined(),
+                    Some(format_caught_error(err, *interrupted.lock())),
+                ),
             }
         });
 
@@ -226,9 +369,6 @@ impl JsRuntime {
         }
     }
 
-    /// Executes init scripts + ordered page `<script>` tags + `DOMContentLoaded` + `load` +
-    /// microtasks/timers/MutationObservers inside **one shared QuickJS-NG session**, then drops
-    /// the JS heap completely to preserve zero-idle-RAM per tab.
     pub fn run_scripts(
         host: &mut JsHostState<'_>,
         init_scripts: &[String],
@@ -236,9 +376,9 @@ impl JsRuntime {
         fire_lifecycle: bool,
     ) -> ScriptRunReport {
         let opts = host.options.clone();
-        let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms.max(50));
-        let interrupted = Rc::new(RefCell::new(false));
-        let intr_flag = Rc::clone(&interrupted);
+        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_millis(opts.timeout_ms.max(50))));
+        let interrupted = Arc::new(Mutex::new(false));
+        let (dl_c, intr_c) = (Arc::clone(&deadline), Arc::clone(&interrupted));
 
         let Ok(rt) = Runtime::new() else {
             return ScriptRunReport {
@@ -249,8 +389,8 @@ impl JsRuntime {
         rt.set_memory_limit(opts.memory_limit_bytes.max(4 * 1024 * 1024));
         rt.set_max_stack_size(opts.max_stack_bytes.max(128 * 1024));
         rt.set_interrupt_handler(Some(Box::new(move || {
-            if Instant::now() >= deadline {
-                *intr_flag.borrow_mut() = true;
+            if Instant::now() >= *dl_c.lock() {
+                *intr_c.lock() = true;
                 true
             } else {
                 false
@@ -265,51 +405,28 @@ impl JsRuntime {
         };
 
         let bridge = Rc::new(RefCell::new(take_bridge(host)));
-        let mut exceptions = Vec::new();
+        let base_url = Arc::new(Mutex::new(bridge.borrow().url.clone()));
+        rt.set_loader(
+            HttpModuleResolver {
+                fallback_base: Arc::clone(&base_url),
+            },
+            HttpModuleLoader {
+                bridge: Rc::clone(&bridge),
+                cache: HashMap::new(),
+            },
+        );
 
+        let mut exceptions = Vec::new();
         ctx.with(|ctx| {
             if let Err(e) = install_bridge(&ctx, &bridge) {
                 exceptions.push(e);
                 return;
             }
-            for init in init_scripts {
-                if let Err(e) = ctx.eval::<(), _>(init.as_str()).catch(&ctx) {
-                    exceptions.push(format_caught_error(e, *interrupted.borrow()));
-                }
-                if *interrupted.borrow() {
-                    return;
-                }
-                drain_jobs(&rt, &ctx, opts.max_timer_steps);
-            }
-            for script in scripts {
-                if script.source.trim().is_empty() {
-                    continue;
-                }
-                if let Err(e) = ctx.eval::<(), _>(script.source.as_str()).catch(&ctx) {
-                    exceptions.push(format!(
-                        "{}: {}",
-                        script.origin,
-                        format_caught_error(e, *interrupted.borrow())
-                    ));
-                    if *interrupted.borrow() {
-                        return;
-                    }
-                }
-                drain_jobs(&rt, &ctx, opts.max_timer_steps / 4 + 2);
-            }
-            if fire_lifecycle && !*interrupted.borrow() {
-                let _ = ctx
-                    .eval::<(), _>("globalThis.__neroDispatchLifecycle('DOMContentLoaded');")
-                    .catch(&ctx);
-                drain_jobs(&rt, &ctx, opts.max_timer_steps);
-                let _ = ctx
-                    .eval::<(), _>("globalThis.__neroDispatchLifecycle('load');")
-                    .catch(&ctx);
-                drain_jobs(&rt, &ctx, opts.max_timer_steps);
-            }
+            run_scripts_in_ctx(&ctx, &base_url, init_scripts, scripts, fire_lifecycle, &opts, &interrupted, &mut exceptions);
         });
 
         let fetches = bridge.borrow().fetch_count;
+        let bindings = std::mem::take(&mut bridge.borrow_mut().binding_events);
         restore_bridge(host, bridge);
 
         ScriptRunReport {
@@ -318,11 +435,74 @@ impl JsRuntime {
             dialogs: host.dialogs.clone(),
             navigated_to: host.navigated_to.clone(),
             fetches,
+            bindings,
         }
     }
 }
 
-fn take_bridge(host: &mut JsHostState<'_>) -> HostBridge {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scripts_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    base_url: &Arc<Mutex<String>>,
+    init_scripts: &[String],
+    scripts: &[ScriptEntry],
+    fire_lifecycle: bool,
+    opts: &JsOptions,
+    interrupted: &Arc<Mutex<bool>>,
+    exceptions: &mut Vec<String>,
+) {
+    for init in init_scripts {
+        if let Err(e) = ctx.eval::<(), _>(init.as_str()).catch(ctx) {
+            exceptions.push(format_caught_error(e, *interrupted.lock()));
+        }
+        if *interrupted.lock() {
+            return;
+        }
+        drain_jobs(ctx, opts.max_timer_steps);
+    }
+    for script in scripts {
+        if script.source.trim().is_empty() {
+            continue;
+        }
+        let res = if script.is_module {
+            let mod_name = if script.origin.starts_with("http://") || script.origin.starts_with("https://") {
+                *base_url.lock() = script.origin.clone();
+                script.origin.clone()
+            } else {
+                format!("{}#{}", *base_url.lock(), script.origin)
+            };
+            match Module::evaluate(ctx.clone(), mod_name, script.source.as_str()).catch(ctx) {
+                Ok(promise) => promise.finish::<()>().catch(ctx),
+                Err(e) => Err(e),
+            }
+        } else {
+            ctx.eval::<(), _>(script.source.as_str()).catch(ctx)
+        };
+        if let Err(e) = res {
+            exceptions.push(format!(
+                "{}: {}",
+                script.origin,
+                format_caught_error(e, *interrupted.lock())
+            ));
+            if *interrupted.lock() {
+                return;
+            }
+        }
+        drain_jobs(ctx, opts.max_timer_steps / 4 + 2);
+    }
+    if fire_lifecycle && !*interrupted.lock() {
+        let _ = ctx
+            .eval::<(), _>("globalThis.__neroDispatchLifecycle('DOMContentLoaded');")
+            .catch(ctx);
+        drain_jobs(ctx, opts.max_timer_steps);
+        let _ = ctx
+            .eval::<(), _>("globalThis.__neroDispatchLifecycle('load');")
+            .catch(ctx);
+        drain_jobs(ctx, opts.max_timer_steps);
+    }
+}
+
+pub(crate) fn take_bridge(host: &mut JsHostState<'_>) -> HostBridge {
     HostBridge {
         doc: std::mem::take(host.doc),
         url: host.url.clone(),
@@ -346,6 +526,13 @@ fn take_bridge(host: &mut JsHostState<'_>) -> HostBridge {
         scroll_y: host.scroll_y,
         history_urls: host.history_urls.clone(),
         history_index: host.history_index,
+        doc_version: 1,
+        doc_dirty: false,
+        storage_dirty: false,
+        cached_layout_version: 0,
+        cached_styles: None,
+        cached_layout: None,
+        binding_events: Vec::new(),
     }
 }
 
@@ -366,7 +553,7 @@ fn restore_bridge(host: &mut JsHostState<'_>, bridge: Rc<RefCell<HostBridge>>) {
     host.history_index = b.history_index;
 }
 
-fn install_bridge<'js>(
+pub(crate) fn install_bridge<'js>(
     ctx: &rquickjs::Ctx<'js>,
     bridge: &Rc<RefCell<HostBridge>>,
 ) -> std::result::Result<(), String> {
@@ -384,7 +571,7 @@ fn install_bridge<'js>(
     Ok(())
 }
 
-fn drain_jobs<'js>(_rt: &Runtime, ctx: &rquickjs::Ctx<'js>, max_timers: usize) {
+pub(crate) fn drain_jobs<'js>(ctx: &rquickjs::Ctx<'js>, max_timers: usize) {
     for _ in 0..8 {
         let _ = ctx.drain_jobs();
         let _ = ctx.eval::<(), _>("globalThis.__neroFlushMutations();");
@@ -396,7 +583,7 @@ fn drain_jobs<'js>(_rt: &Runtime, ctx: &rquickjs::Ctx<'js>, max_timers: usize) {
     }
 }
 
-fn format_value<'js>(ctx: &rquickjs::Ctx<'js>, val: Value<'js>) -> CdpRemoteObject {
+pub(crate) fn format_value<'js>(ctx: &rquickjs::Ctx<'js>, val: Value<'js>) -> CdpRemoteObject {
     let Ok(fmt) = ctx
         .globals()
         .get::<_, Function<'js>>("__neroFormatResult")
@@ -424,15 +611,13 @@ fn format_value<'js>(ctx: &rquickjs::Ctx<'js>, val: Value<'js>) -> CdpRemoteObje
     }
 }
 
-fn format_caught_error(err: CaughtError<'_>, was_interrupted: bool) -> String {
+pub(crate) fn format_caught_error(err: CaughtError<'_>, was_interrupted: bool) -> String {
     if was_interrupted {
         return "execution step budget exceeded (timeout interrupt)".into();
     }
     match err {
         CaughtError::Exception(ex) => {
-            let msg = ex
-                .message()
-                .unwrap_or_else(|| format!("{ex:?}"));
+            let msg = ex.message().unwrap_or_else(|| format!("{ex:?}"));
             if msg.to_ascii_lowercase().contains("interrupted") {
                 "execution step budget exceeded (timeout interrupt)".into()
             } else if let Some(stack) = ex.stack() {
@@ -549,5 +734,81 @@ mod tests {
         let res = JsRuntime::evaluate(&mut host, "try { while (true) {} } catch (e) { 'escaped'; }");
         assert!(res.exception.is_some());
         assert!(res.exception.unwrap().contains("step budget"));
+    }
+
+    #[test]
+    fn es_modules_webcrypto_formdata_custom_elements_and_observers() {
+        struct MockModNet;
+        impl JsNetHandler for MockModNet {
+            fn fetch(&self, req: JsNetRequest) -> std::result::Result<JsNetResponse, String> {
+                if req.url == "https://app.test/math.js" {
+                    return Ok(JsNetResponse {
+                        url: req.url,
+                        status: 200,
+                        status_text: "OK".into(),
+                        headers: vec![("content-type".into(), "text/javascript".into())],
+                        body: b"export function add(a, b) { return a + b; }".to_vec(),
+                    });
+                }
+                Err("not found".into())
+            }
+        }
+
+        let mut doc = parse_html(
+            r#"<html><body>
+              <form id="f"><input name="user" value="nero"/><input type="checkbox" name="ok" checked/></form>
+              <div id="out"></div>
+            </body></html>"#,
+        );
+        let mut url = "https://app.test/index.html".to_string();
+        let profile = BrowserProfile {
+            viewport: nero_core::Viewport {
+                prefers_dark: true,
+                ..nero_core::Viewport::default()
+            },
+            ..BrowserProfile::default()
+        };
+        let mut ls = HashMap::new();
+        let mut ss = HashMap::new();
+        let mut host = JsHostState::simple(&mut doc, &mut url, &profile, &mut ls, &mut ss);
+        host.net_handler = Some(Arc::new(MockModNet));
+
+        let rep = JsRuntime::run_scripts(
+            &mut host,
+            &[],
+            &[ScriptEntry::module(
+                r#"
+                import { add } from './math.js';
+                const sum = add(19, 23);
+                const fd = new FormData(document.getElementById('f'));
+                const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+                customElements.define('nero-card', class extends HTMLElement {});
+                const hasEl = !!customElements.get('nero-card');
+                const digBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc'));
+                const hex = Array.from(new Uint8Array(digBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+                let sawResize = false;
+                const ro = new ResizeObserver((entries) => { sawResize = entries.length === 1; });
+                ro.observe(document.getElementById('out'));
+                await Promise.resolve();
+                document.getElementById('out').textContent = JSON.stringify({
+                  sum, user: fd.get('user'), ok: fd.get('ok'), dark, hasEl, sawResize,
+                  sha: hex.slice(0, 12)
+                });
+                "#,
+                "inline-module#0",
+            )],
+            true,
+        );
+        assert!(rep.exceptions.is_empty(), "module exceptions: {:?}", rep.exceptions);
+        let txt = doc.inner_text(doc.get_element_by_id("out").unwrap());
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v["sum"], 42);
+        assert_eq!(v["user"], "nero");
+        assert_eq!(v["ok"], "on");
+        assert_eq!(v["dark"], true);
+        assert_eq!(v["hasEl"], true);
+        assert_eq!(v["sawResize"], true);
+        // SHA-256("abc") starts with ba7816bf8f01
+        assert_eq!(v["sha"], "ba7816bf8f01");
     }
 }

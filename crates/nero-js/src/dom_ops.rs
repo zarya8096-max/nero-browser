@@ -2,9 +2,10 @@ use base64::Engine;
 use nero_core::{intern_lower, sym, BrowserProfile};
 use nero_dom::{Document, NodeId, NodeKind};
 use nero_layout::LayoutTree;
-use nero_style::{matches_selector, query_selector, query_selector_all, StyleEngine, Stylesheet};
+use nero_style::{matches_selector, query_selector, query_selector_all, StyleEngine, StyleTree, Stylesheet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -92,9 +93,38 @@ pub struct HostBridge {
     pub scroll_y: f32,
     pub history_urls: Vec<String>,
     pub history_index: usize,
+    pub doc_version: u64,
+    pub doc_dirty: bool,
+    pub storage_dirty: bool,
+    pub cached_layout_version: u64,
+    pub cached_styles: Option<StyleTree>,
+    pub cached_layout: Option<LayoutTree>,
+    pub binding_events: Vec<(String, String)>,
 }
 
 impl HostBridge {
+    pub fn ensure_layout(&mut self) -> (&StyleTree, &LayoutTree) {
+        if self.cached_layout_version != self.doc_version
+            || self.cached_styles.is_none()
+            || self.cached_layout.is_none()
+        {
+            let styles = StyleEngine::compute(&self.doc, &self.external_sheets, self.profile.viewport);
+            let layout = LayoutTree::compute(&self.doc, &styles, self.profile.viewport);
+            self.cached_styles = Some(styles);
+            self.cached_layout = Some(layout);
+            self.cached_layout_version = self.doc_version;
+        }
+        (
+            self.cached_styles.as_ref().unwrap(),
+            self.cached_layout.as_ref().unwrap(),
+        )
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.doc_version = self.doc_version.wrapping_add(1);
+        self.doc_dirty = true;
+    }
+
     pub fn dispatch(&mut self, op: &str, args_json: &str) -> String {
         let args: JsonValue = serde_json::from_str(args_json).unwrap_or(JsonValue::Null);
         let res = self.dispatch_inner(op, &args);
@@ -137,6 +167,8 @@ impl HostBridge {
                     "dsf": self.profile.viewport.device_scale_factor,
                     "isMobile": self.profile.viewport.is_mobile,
                     "hasTouch": self.profile.viewport.has_touch,
+                    "prefersDark": self.profile.viewport.prefers_dark,
+                    "printMedia": self.profile.viewport.print_media,
                     "secChUa": self.profile.sec_ch_ua,
                     "secChUaMobile": self.profile.sec_ch_ua_mobile,
                     "secChUaPlatform": self.profile.sec_ch_ua_platform,
@@ -268,6 +300,7 @@ impl HostBridge {
                     &mut self.local_storage
                 };
                 map.insert(k, v);
+                self.storage_dirty = true;
                 JsonValue::Null
             }
             "storageRemove" => {
@@ -277,6 +310,7 @@ impl HostBridge {
                     &mut self.local_storage
                 };
                 map.remove(s("key"));
+                self.storage_dirty = true;
                 JsonValue::Null
             }
             "storageClear" => {
@@ -286,6 +320,7 @@ impl HostBridge {
                     &mut self.local_storage
                 };
                 map.clear();
+                self.storage_dirty = true;
                 JsonValue::Null
             }
             "storageKeys" => {
@@ -316,6 +351,32 @@ impl HostBridge {
                 }
                 out.truncate(len);
                 json!(out)
+            }
+            "cryptoDigest" => {
+                let algo = s("algo").to_ascii_uppercase().replace('_', "-");
+                let bytes = args
+                    .get("dataB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let digest: Option<Vec<u8>> = match algo.as_str() {
+                    "SHA-256" | "SHA256" => Some(Sha256::digest(&bytes).to_vec()),
+                    "SHA-384" | "SHA384" => Some(Sha384::digest(&bytes).to_vec()),
+                    "SHA-512" | "SHA512" => Some(Sha512::digest(&bytes).to_vec()),
+                    _ => None,
+                };
+                match digest {
+                    Some(d) => json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(d) }),
+                    None => json!({ "ok": false, "error": format!("unsupported digest algorithm: {algo}") }),
+                }
+            }
+            "bindingCall" => {
+                let name = s("name").to_string();
+                let payload = s("payload").to_string();
+                if self.binding_events.len() < 256 {
+                    self.binding_events.push((name, payload));
+                }
+                JsonValue::Null
             }
             "parseUrl" => {
                 let raw = s("url");
@@ -392,6 +453,7 @@ impl HostBridge {
             },
             "setDocTitle" => {
                 self.doc.set_title(s("value"));
+                self.doc_dirty = true;
                 JsonValue::Null
             }
             "getElementById" => self
@@ -581,6 +643,7 @@ impl HostBridge {
             "setFormValue" => {
                 if let Some(id) = nid("id") {
                     self.doc.set_form_value(id, s("value").to_string());
+                    self.invalidate_layout();
                 }
                 JsonValue::Null
             }
@@ -588,6 +651,7 @@ impl HostBridge {
                 if let Some(id) = nid("id") {
                     let v = args.get("value").and_then(|x| x.as_bool()).unwrap_or(false);
                     self.doc.set_checked(id, v);
+                    self.invalidate_layout();
                 }
                 JsonValue::Null
             }
@@ -685,6 +749,7 @@ impl HostBridge {
                         if ty.eq_ignore_ascii_case("checkbox") {
                             let cur = self.doc.is_checked(id);
                             self.doc.set_checked(id, !cur);
+                            self.invalidate_layout();
                         } else if ty.eq_ignore_ascii_case("radio") {
                             self.doc.select_radio(id);
                         }
@@ -708,11 +773,12 @@ impl HostBridge {
             }
             "rect" => {
                 let Some(id) = nid("id") else {
-                    return json!({"x":0,"y":0,"left":0,"top":0,"width":0,"height":0,"right":0,"bottom":0});
+                    return json!({"x":0,"y":0,"left":0,"top":0,"width":0,"height":0,"right":0,"bottom":0,"scrollHeight":0,"scrollWidth":0});
                 };
-                let styles = StyleEngine::compute(&self.doc, &self.external_sheets, self.profile.viewport);
-                let layout = LayoutTree::compute(&self.doc, &styles, self.profile.viewport);
+                let (_, layout) = self.ensure_layout();
                 let r = layout.get(id).map(|b| b.rect).unwrap_or_default();
+                let doc_h = layout.document_height;
+                let vp_w = layout.viewport.width as f32;
                 json!({
                     "x": r.x,
                     "y": r.y,
@@ -722,15 +788,19 @@ impl HostBridge {
                     "height": r.height,
                     "right": r.x + r.width,
                     "bottom": r.y + r.height,
+                    "scrollHeight": doc_h,
+                    "scrollWidth": vp_w,
                 })
             }
             "computedStyle" => {
                 let Some(id) = nid("id") else { return json!({}) };
-                let styles = StyleEngine::compute(&self.doc, &self.external_sheets, self.profile.viewport);
+                let (styles, _) = self.ensure_layout();
                 let mut m = serde_json::Map::new();
                 if let Some(st) = styles.get(id) {
                     for (k, v) in st.to_cdp_properties() {
-                        m.insert(camel_case(&k), json!(v));
+                        if !k.starts_with("--") {
+                            m.insert(camel_case(&k), json!(v));
+                        }
                         m.insert(k, json!(v));
                     }
                 }
@@ -813,6 +883,10 @@ impl HostBridge {
         added_ids: Vec<u32>,
         removed_ids: Vec<u32>,
     ) {
+        if self.doc_version == self.cached_layout_version {
+            self.doc_version = self.doc_version.wrapping_add(1);
+        }
+        self.doc_dirty = true;
         if self.mutations.len() < 1024 {
             self.mutations.push(MutationRecord {
                 kind: kind.into(),

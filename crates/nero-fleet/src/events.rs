@@ -108,6 +108,11 @@ pub enum BrowserEvent {
         tab_id: String,
         text: String,
     },
+    RuntimeBindingCalled {
+        tab_id: String,
+        name: String,
+        payload: String,
+    },
     TargetCreated {
         tab_id: String,
         url: String,

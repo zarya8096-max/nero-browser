@@ -1,7 +1,8 @@
 use crate::bridge::ChromiumBridge;
 use crate::events::{BrowserEvent, FetchInterceptorHub, StoredResponseBody};
 use crate::tab::{
-    is_js_script_type, ActionResult, AgentAction, HistoryEntry, Tab, TabInfo, TabPayload, TabTier,
+    is_js_script_type, origin_of, ActionResult, AgentAction, HistoryEntry, Tab, TabInfo,
+    TabPayload, TabTier,
 };
 use nero_ax::{
     detect_access_gate, extract_article, extract_page_images, AXNode, AgentSnapshot, Article,
@@ -13,13 +14,13 @@ use nero_core::{
 use nero_dom::{parse_html, NodeId, NodeKind};
 use nero_js::{
     ConsoleEntry, EvalResult, JsHostState, JsNetHandler, JsNetRequest, JsNetResponse, JsOptions,
-    JsRuntime, ScriptEntry,
+    JsRuntime, LiveJsInit, LiveJsSession, ScriptEntry,
 };
 use nero_layout::BoxModel;
 use nero_net::{
     fetch_image_for_view, search_web, search_web_images, BoundedImageCache, Cookie, CookieJar,
-    FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, ProxyConfig, ResourceRule,
-    ResourceType, SecurityPolicy, ViewedImage, WebSearchResult,
+    FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, PersistedProfile, ProfileStore,
+    ProxyConfig, ResourceRule, ResourceType, SecurityPolicy, ViewedImage, WebSearchResult,
 };
 use nero_style::{query_selector, query_selector_all, SharedStylesheetCache, Stylesheet};
 use parking_lot::{Mutex, RwLock};
@@ -61,6 +62,8 @@ pub struct FleetConfig {
     pub max_external_stylesheets: usize,
     pub max_iframes: usize,
     pub js_options: JsOptions,
+    pub max_live_js_sessions: usize,
+    pub profile_dir: Option<std::path::PathBuf>,
     pub security_policy: SecurityPolicy,
     pub proxy_url: Option<String>,
     pub chromium_bridge_ws: Option<String>,
@@ -77,6 +80,8 @@ impl Default for FleetConfig {
             max_external_stylesheets: 16,
             max_iframes: 4,
             js_options: JsOptions::default(),
+            max_live_js_sessions: 16,
+            profile_dir: None,
             security_policy: SecurityPolicy::default(),
             proxy_url: None,
             chromium_bridge_ws: None,
@@ -99,6 +104,7 @@ pub struct BulkTabInput {
 pub struct BrowserContext {
     pub id: String,
     pub cookies: Arc<CookieJar>,
+    pub origin_storage: RwLock<HashMap<String, HashMap<String, String>>>,
     pub profile: RwLock<BrowserProfile>,
     pub extra_headers: RwLock<Vec<(String, String)>>,
 }
@@ -108,8 +114,31 @@ impl BrowserContext {
         Self {
             id,
             cookies: Arc::new(CookieJar::new()),
+            origin_storage: RwLock::new(HashMap::new()),
             profile: RwLock::new(profile),
             extra_headers: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn get_origin_storage(&self, origin: &str) -> HashMap<String, String> {
+        if origin.is_empty() {
+            return HashMap::new();
+        }
+        self.origin_storage
+            .read()
+            .get(origin)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_origin_storage(&self, origin: &str, data: HashMap<String, String>) {
+        if origin.is_empty() {
+            return;
+        }
+        if data.is_empty() {
+            self.origin_storage.write().remove(origin);
+        } else {
+            self.origin_storage.write().insert(origin.to_string(), data);
         }
     }
 }
@@ -135,6 +164,12 @@ impl BrowserFleet {
             "default".into(),
             config.default_profile.clone(),
         ));
+        if let Some(dir) = &config.profile_dir {
+            if let Ok(loaded) = ProfileStore::new(dir).load() {
+                default_ctx.cookies.import_all(loaded.cookies);
+                *default_ctx.origin_storage.write() = loaded.local_storage;
+            }
+        }
         let mut contexts = HashMap::new();
         contexts.insert("default".into(), default_ctx);
 
@@ -542,15 +577,16 @@ impl BrowserFleet {
                     }
                 }
 
-                // 2. Collect `<script>` tags in document order (normal inline/external, then `defer`)
+                // 2. Collect `<script>` tags in document order (normal inline/external, then `defer`, then `type="module"`)
                 if cfg.run_inline_scripts {
                     #[derive(Clone)]
                     enum ScriptSlot {
-                        Inline(String, String),
-                        External(String),
+                        Inline { code: String, origin: String, is_module: bool },
+                        External { url: String, is_module: bool },
                     }
                     let mut normal_slots: Vec<ScriptSlot> = Vec::new();
                     let mut defer_slots: Vec<ScriptSlot> = Vec::new();
+                    let mut module_slots: Vec<ScriptSlot> = Vec::new();
                     let mut ext_urls: Vec<String> = Vec::new();
                     let mut inline_idx = 0usize;
 
@@ -559,9 +595,13 @@ impl BrowserFleet {
                         if n.kind != NodeKind::Element || n.tag != nero_core::sym::SCRIPT {
                             continue;
                         }
-                        if !is_js_script_type(doc.get_attr(id, nero_core::sym::TYPE)) {
+                        let ty = doc.get_attr(id, nero_core::sym::TYPE);
+                        if !is_js_script_type(ty) {
                             continue;
                         }
+                        let is_module = ty
+                            .map(|t| t.trim().eq_ignore_ascii_case("module"))
+                            .unwrap_or(false);
                         if let Some(src) = doc.get_attr(id, nero_core::sym::SRC) {
                             if ext_urls.len() >= cfg.max_external_scripts {
                                 continue;
@@ -571,21 +611,34 @@ impl BrowserFleet {
                                     let s = abs.to_string();
                                     let is_defer = doc.has_attr(id, nero_core::intern_lower("defer"));
                                     ext_urls.push(s.clone());
-                                    if is_defer {
-                                        defer_slots.push(ScriptSlot::External(s));
+                                    let slot = ScriptSlot::External { url: s, is_module };
+                                    if is_module {
+                                        module_slots.push(slot);
+                                    } else if is_defer {
+                                        defer_slots.push(slot);
                                     } else {
-                                        normal_slots.push(ScriptSlot::External(s));
+                                        normal_slots.push(slot);
                                     }
                                 }
                             }
                         } else {
                             let code = doc.text_content(id);
                             if !code.trim().is_empty() && code.len() <= 256 * 1024 {
-                                normal_slots.push(ScriptSlot::Inline(
+                                let slot = ScriptSlot::Inline {
                                     code,
-                                    format!("inline-script#{inline_idx}"),
-                                ));
+                                    origin: if is_module {
+                                        format!("inline-module#{inline_idx}")
+                                    } else {
+                                        format!("inline-script#{inline_idx}")
+                                    },
+                                    is_module,
+                                };
                                 inline_idx += 1;
+                                if is_module {
+                                    module_slots.push(slot);
+                                } else {
+                                    normal_slots.push(slot);
+                                }
                             }
                         }
                     }
@@ -610,16 +663,25 @@ impl BrowserFleet {
                         }
                     }
 
-                    for slot in normal_slots.into_iter().chain(defer_slots) {
+                    for slot in normal_slots
+                        .into_iter()
+                        .chain(defer_slots)
+                        .chain(module_slots)
+                    {
                         match slot {
-                            ScriptSlot::Inline(code, origin) => {
-                                ordered_scripts.push(ScriptEntry { source: code, origin });
+                            ScriptSlot::Inline { code, origin, is_module } => {
+                                ordered_scripts.push(ScriptEntry {
+                                    source: code,
+                                    origin,
+                                    is_module,
+                                });
                             }
-                            ScriptSlot::External(u) => {
+                            ScriptSlot::External { url: u, is_module } => {
                                 if let Some(code) = ext_map.get(&u) {
                                     ordered_scripts.push(ScriptEntry {
                                         source: code.clone(),
                                         origin: u,
+                                        is_module,
                                     });
                                 }
                             }
@@ -641,20 +703,29 @@ impl BrowserFleet {
         let mut js_set_cookies = Vec::new();
         let mut js_nav_entries = Vec::new();
 
-        let (mut ls, mut ss, history_urls, history_index, sx, sy) = {
+        let origin_key = origin_of(&resp.final_url);
+        let (mut ls, mut ss, history_urls, history_index, sx, sy, tab_bindings) = {
             let t = tab_arc.lock();
+            let shared_ls = if !origin_key.is_empty() {
+                ctx.get_origin_storage(&origin_key)
+            } else {
+                t.local_storage.clone()
+            };
             (
-                t.local_storage.clone(),
+                shared_ls,
                 t.session_storage.clone(),
                 t.history.iter().map(|h| h.url.clone()).collect::<Vec<_>>(),
                 t.history_index,
                 t.scroll_x,
                 t.scroll_y,
+                t.js_bindings.clone(),
             )
         };
 
         let mut updated_sx = sx;
         let mut updated_sy = sy;
+        let mut new_live_js: Option<LiveJsSession> = None;
+        let mut new_bindings: Vec<(String, String)> = Vec::new();
 
         if cfg.run_inline_scripts && (!ordered_scripts.is_empty() || !init_scripts.is_empty()) {
             let cookies_hdr = Url::parse(&final_url)
@@ -678,46 +749,110 @@ impl BrowserFleet {
             let sheets_for_js = external_sheets.clone();
             let js_opts = cfg.js_options.clone();
             let prof_for_js = profile.clone();
-            let run_res = tokio::task::spawn_blocking(move || {
-                let mut host = JsHostState {
-                    doc: &mut doc,
-                    url: &mut final_url,
-                    profile: &prof_for_js,
-                    local_storage: &mut ls,
-                    session_storage: &mut ss,
-                    cookies_header: cookies_hdr,
-                    set_cookies: Vec::new(),
-                    console: Vec::new(),
-                    navigated_to: None,
-                    dialogs: Vec::new(),
-                    external_sheets: sheets_for_js,
-                    net_handler: Some(handler),
-                    options: js_opts,
-                    scroll_x: sx,
-                    scroll_y: sy,
-                    history_urls,
-                    history_index,
-                };
-                let report = JsRuntime::run_scripts(&mut host, &init_scripts, &ordered_scripts, true);
-                let set_c = std::mem::take(&mut host.set_cookies);
-                let out_sx = host.scroll_x;
-                let out_sy = host.scroll_y;
-                (doc, final_url, ls, ss, set_c, out_sx, out_sy, report)
-            })
-            .await
-            .map_err(|e| NeroError::JavaScript(format!("js task join error: {e}")))?;
+            if cfg.max_live_js_sessions > 0 {
+                self.evict_excess_js_sessions(cfg.max_live_js_sessions.saturating_sub(1));
+                let doc_clone = doc.clone();
+                let url_clone = final_url.clone();
+                let ls_clone = ls.clone();
+                let ss_clone = ss.clone();
+                let run_res = tokio::task::spawn_blocking(move || {
+                    let sess = LiveJsSession::spawn(LiveJsInit {
+                        doc: doc_clone,
+                        url: url_clone,
+                        profile: prof_for_js,
+                        local_storage: ls_clone,
+                        session_storage: ss_clone,
+                        cookies_header: cookies_hdr,
+                        external_sheets: sheets_for_js,
+                        net_handler: Some(handler.clone()),
+                        options: js_opts,
+                        scroll_x: sx,
+                        scroll_y: sy,
+                        history_urls,
+                        history_index,
+                    })?;
+                    for bname in &tab_bindings {
+                        sess.add_binding(bname);
+                    }
+                    let (excs, delta) = sess.run_scripts(
+                        init_scripts,
+                        ordered_scripts,
+                        true,
+                        None,
+                        Some(handler),
+                    )?;
+                    Ok::<_, String>((sess, excs, delta))
+                })
+                .await
+                .map_err(|e| NeroError::JavaScript(format!("js task join error: {e}")))?;
+                match run_res {
+                    Ok((sess, excs, delta)) => {
+                        if let Some(d) = delta.doc {
+                            doc = d;
+                        }
+                        final_url = delta.url;
+                        if let Some(nls) = delta.local_storage {
+                            ls = nls;
+                        }
+                        if let Some(nss) = delta.session_storage {
+                            ss = nss;
+                        }
+                        js_set_cookies = delta.set_cookies;
+                        updated_sx = delta.scroll_x;
+                        updated_sy = delta.scroll_y;
+                        new_console = delta.console;
+                        new_dialogs = delta.dialogs;
+                        new_exceptions = excs;
+                        new_bindings = delta.bindings;
+                        new_live_js = Some(sess);
+                    }
+                    Err(err) => {
+                        new_exceptions.push(err);
+                    }
+                }
+            } else {
+                let run_res = tokio::task::spawn_blocking(move || {
+                    let mut host = JsHostState {
+                        doc: &mut doc,
+                        url: &mut final_url,
+                        profile: &prof_for_js,
+                        local_storage: &mut ls,
+                        session_storage: &mut ss,
+                        cookies_header: cookies_hdr,
+                        set_cookies: Vec::new(),
+                        console: Vec::new(),
+                        navigated_to: None,
+                        dialogs: Vec::new(),
+                        external_sheets: sheets_for_js,
+                        net_handler: Some(handler),
+                        options: js_opts,
+                        scroll_x: sx,
+                        scroll_y: sy,
+                        history_urls,
+                        history_index,
+                    };
+                    let report = JsRuntime::run_scripts(&mut host, &init_scripts, &ordered_scripts, true);
+                    let set_c = std::mem::take(&mut host.set_cookies);
+                    let out_sx = host.scroll_x;
+                    let out_sy = host.scroll_y;
+                    (doc, final_url, ls, ss, set_c, out_sx, out_sy, report)
+                })
+                .await
+                .map_err(|e| NeroError::JavaScript(format!("js task join error: {e}")))?;
 
-            doc = run_res.0;
-            final_url = run_res.1;
-            ls = run_res.2;
-            ss = run_res.3;
-            js_set_cookies = run_res.4;
-            updated_sx = run_res.5;
-            updated_sy = run_res.6;
-            let report = run_res.7;
-            new_console = report.console;
-            new_dialogs = report.dialogs;
-            new_exceptions = report.exceptions;
+                doc = run_res.0;
+                final_url = run_res.1;
+                ls = run_res.2;
+                ss = run_res.3;
+                js_set_cookies = run_res.4;
+                updated_sx = run_res.5;
+                updated_sy = run_res.6;
+                let report = run_res.7;
+                new_console = report.console;
+                new_dialogs = report.dialogs;
+                new_exceptions = report.exceptions;
+                new_bindings = report.bindings;
+            }
             js_nav_entries = std::mem::take(&mut *net_log_buf.lock());
         }
 
@@ -725,6 +860,10 @@ impl BrowserFleet {
             for sc in &js_set_cookies {
                 ctx.cookies.parse_set_cookie(&parsed_url, sc);
             }
+        }
+        let final_origin = origin_of(&final_url);
+        if !final_origin.is_empty() && !ls.is_empty() {
+            ctx.set_origin_storage(&final_origin, ls.clone());
         }
 
         let loader_id = format!("loader-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -750,6 +889,10 @@ impl BrowserFleet {
                 t.push_console(c.clone());
             }
             t.dialogs.extend(new_dialogs.clone());
+            t.live_js = new_live_js;
+            if t.live_js.is_some() {
+                t.last_js_seq = seq;
+            }
             t.replace_loaded_doc(doc, external_sheets);
             t.last_response_body = if html.len() <= 256 * 1024 {
                 Some(html)
@@ -782,6 +925,13 @@ impl BrowserFleet {
                 kind: d.kind,
                 message: d.message,
                 default_prompt: d.default_prompt,
+            });
+        }
+        for (bname, bpayload) in new_bindings {
+            self.emit(BrowserEvent::RuntimeBindingCalled {
+                tab_id: tab_id.to_string(),
+                name: bname,
+                payload: bpayload,
             });
         }
         self.emit(BrowserEvent::PageFrameNavigated {
@@ -1234,7 +1384,7 @@ impl BrowserFleet {
         t.eval_js_with_opts(expression, &profile, &ctx.cookies, opts, None)
     }
 
-    /// Async JS evaluation supporting live `fetch()` / `XMLHttpRequest` and `awaitPromise`.
+    /// Async JS evaluation supporting live persistent QuickJS-NG sessions, `fetch()`/`XHR`, and `awaitPromise`.
     pub async fn eval_js_async(
         &self,
         tab_id: &str,
@@ -1242,29 +1392,18 @@ impl BrowserFleet {
         await_promise: bool,
     ) -> Result<EvalResult> {
         let tab_arc = self.get_tab(tab_id)?;
-        let (ctx_id, tab_extra, profile_override, init_scripts, cookies_url, mut doc, mut ls, mut ss, sheets, history_urls, history_index, sx, sy) = {
-            let mut t = tab_arc.lock();
-            t.thaw_to_warm()?;
-            t.demote_to_warm();
-            let doc = std::mem::take(t.doc_mut()?);
-            let sheets = t.external_sheets_cloned();
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let ctx = self.get_context(&ctx_id)?;
+        let (tab_extra, profile_override, init_scripts, cookies_url, has_live_js) = {
+            let t = tab_arc.lock();
             (
-                t.context_id.clone(),
                 t.extra_headers.clone(),
                 t.profile_override.clone(),
                 t.init_scripts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
                 t.url.clone(),
-                doc,
-                t.local_storage.clone(),
-                t.session_storage.clone(),
-                sheets,
-                t.history.iter().map(|h| h.url.clone()).collect::<Vec<_>>(),
-                t.history_index,
-                t.scroll_x,
-                t.scroll_y,
+                t.live_js.is_some(),
             )
         };
-        let ctx = self.get_context(&ctx_id)?;
         let profile = profile_override.unwrap_or_else(|| ctx.profile.read().clone());
         let mut headers = ctx.extra_headers.read().clone();
         headers.extend(tab_extra);
@@ -1289,6 +1428,103 @@ impl BrowserFleet {
             )),
             recorded: Arc::clone(&net_log_buf),
         });
+
+        // Fast path: evaluate directly inside the tab's persistent LiveJsSession
+        if has_live_js {
+            let expr = expression.to_string();
+            let timeout_ms = js_opts.timeout_ms;
+            let live_tab = Arc::clone(&tab_arc);
+            let live_handler = Arc::clone(&handler);
+            let ch = Some(cookies_hdr.clone());
+            let run_live = tokio::task::spawn_blocking(move || {
+                let t = live_tab.lock();
+                if let Some(sess) = &t.live_js {
+                    let res = sess.evaluate(expr, await_promise, timeout_ms, ch, Some(live_handler));
+                    Some(res)
+                } else {
+                    None
+                }
+            })
+            .await
+            .map_err(|e| NeroError::JavaScript(format!("js live eval join error: {e}")))?;
+
+            if let Some(Ok((obj, exc, delta))) = run_live {
+                let seq = self.tick_seq();
+                let recorded = std::mem::take(&mut *net_log_buf.lock());
+                let console_out = delta.console.clone();
+                let dialogs_out = delta.dialogs.clone();
+                let nav_out = delta.navigated_to.clone();
+                let origin_after = origin_of(&delta.url);
+                let ls_snapshot = delta.local_storage.clone();
+                let bindings = {
+                    let mut t = tab_arc.lock();
+                    t.last_touched_seq = seq;
+                    t.last_js_seq = seq;
+                    for (ne, sb) in recorded {
+                        let rid = ne.request_id.clone();
+                        t.push_network(ne);
+                        t.push_response_body(rid, sb);
+                    }
+                    t.apply_js_delta(delta, &ctx.cookies)
+                };
+                if let Some(ls) = ls_snapshot {
+                    ctx.set_origin_storage(&origin_after, ls);
+                }
+                for (bname, bpayload) in bindings {
+                    self.emit(BrowserEvent::RuntimeBindingCalled {
+                        tab_id: tab_id.to_string(),
+                        name: bname,
+                        payload: bpayload,
+                    });
+                }
+                for c in &console_out {
+                    self.emit(BrowserEvent::RuntimeConsoleApiCalled {
+                        tab_id: tab_id.to_string(),
+                        level: c.level.clone(),
+                        text: c.text.clone(),
+                        timestamp_ms: c.timestamp_ms,
+                    });
+                }
+                if let Some(ex) = &exc {
+                    self.emit(BrowserEvent::RuntimeExceptionThrown {
+                        tab_id: tab_id.to_string(),
+                        text: ex.clone(),
+                    });
+                }
+                return Ok(EvalResult {
+                    result: obj,
+                    console: console_out,
+                    exception: exc,
+                    steps_executed: 1,
+                    navigated_to: nav_out,
+                    dialogs: dialogs_out,
+                });
+            }
+        }
+
+        let (mut doc, mut ls, mut ss, sheets, history_urls, history_index, sx, sy) = {
+            let mut t = tab_arc.lock();
+            t.thaw_to_warm()?;
+            t.demote_to_warm();
+            let doc = std::mem::take(t.doc_mut()?);
+            let sheets = t.external_sheets_cloned();
+            let origin_key = origin_of(&t.url);
+            let shared_ls = if !origin_key.is_empty() {
+                ctx.get_origin_storage(&origin_key)
+            } else {
+                t.local_storage.clone()
+            };
+            (
+                doc,
+                shared_ls,
+                t.session_storage.clone(),
+                sheets,
+                t.history.iter().map(|h| h.url.clone()).collect::<Vec<_>>(),
+                t.history_index,
+                t.scroll_x,
+                t.scroll_y,
+            )
+        };
 
         let expr = expression.to_string();
         let prof_for_js = profile.clone();
@@ -1327,6 +1563,10 @@ impl BrowserFleet {
             for sc in &set_c {
                 ctx.cookies.parse_set_cookie(&u, sc);
             }
+        }
+        let origin_after = origin_of(&new_url);
+        if !origin_after.is_empty() && !ls.is_empty() {
+            ctx.set_origin_storage(&origin_after, ls.clone());
         }
         let seq = self.tick_seq();
         let recorded = std::mem::take(&mut *net_log_buf.lock());
@@ -1372,6 +1612,116 @@ impl BrowserFleet {
         let ctx = self.get_context(&ctx_id)?;
         let profile = ctx.profile.read().clone();
         let seq = self.tick_seq();
+
+        // Dispatch live DOM events first when the tab has a persistent QuickJS-NG session,
+        // honoring `event.preventDefault()` on clicks, form submits, and SPA routers!
+        let has_live_js = tab_arc.lock().live_js.is_some();
+        if has_live_js {
+            match &action {
+                AgentAction::Click { target, x, y } => {
+                    let resolved_nid = {
+                        let mut t = tab_arc.lock();
+                        t.ensure_hot(&profile)?;
+                        if let Some(tgt) = target {
+                            t.resolve_target_pub(tgt, &profile).ok()
+                        } else if let (Some(px), Some(py)) = (x, y) {
+                            match &t.payload {
+                                TabPayload::Hot(h) => h.layout.hit_test(*px, *py),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(nid) = resolved_nid {
+                        let live_tab = Arc::clone(&tab_arc);
+                        let run = tokio::task::spawn_blocking(move || {
+                            let t = live_tab.lock();
+                            t.live_js.as_ref().map(|s| s.dispatch_event(nid, "click", "{}", None, None))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(Ok((allowed, _exc, delta))) = run {
+                            let js_nav = delta.navigated_to.clone();
+                            let origin_after = origin_of(&delta.url);
+                            let ls_snap = delta.local_storage.clone();
+                            let bindings = {
+                                let mut t = tab_arc.lock();
+                                t.last_touched_seq = seq;
+                                t.last_js_seq = seq;
+                                t.apply_js_delta(delta, &ctx.cookies)
+                            };
+                            if let Some(ls) = ls_snap {
+                                ctx.set_origin_storage(&origin_after, ls);
+                            }
+                            for (bn, bp) in bindings {
+                                self.emit(BrowserEvent::RuntimeBindingCalled {
+                                    tab_id: tab_id.to_string(),
+                                    name: bn,
+                                    payload: bp,
+                                });
+                            }
+                            if let Some(next_url) = js_nav {
+                                let _ = self.navigate(tab_id, &next_url).await?;
+                                return Ok(ActionResult {
+                                    ok: true,
+                                    detail: format!("clicked node {} (live JS navigated -> {next_url})", nid.0),
+                                    navigate_to: Some(next_url),
+                                    pending_submit: None,
+                                });
+                            }
+                            if !allowed {
+                                return Ok(ActionResult {
+                                    ok: true,
+                                    detail: format!("clicked node {} (handled by live JS preventDefault)", nid.0),
+                                    navigate_to: None,
+                                    pending_submit: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                AgentAction::Type { target, .. } | AgentAction::Select { target, .. } => {
+                    let is_type = matches!(action, AgentAction::Type { .. });
+                    let res = {
+                        let mut t = tab_arc.lock();
+                        t.last_touched_seq = seq;
+                        t.perform_action(action.clone(), &profile, &ctx.cookies)?
+                    };
+                    if res.ok {
+                        let tgt = target.clone();
+                        let nid_opt = tab_arc.lock().resolve_target_pub(&tgt, &profile).ok();
+                        if let Some(nid) = nid_opt {
+                            let live_tab = Arc::clone(&tab_arc);
+                            let evs = if is_type { vec!["input", "change"] } else { vec!["change"] };
+                            for ev_name in evs {
+                                let lt = Arc::clone(&live_tab);
+                                if let Ok(Some(Ok((_, _, delta)))) = tokio::task::spawn_blocking(move || {
+                                    lt.lock().live_js.as_ref().map(|s| s.dispatch_event(nid, ev_name, "{}", None, None))
+                                }).await {
+                                    let origin_after = origin_of(&delta.url);
+                                    let ls_snap = delta.local_storage.clone();
+                                    let bindings = tab_arc.lock().apply_js_delta(delta, &ctx.cookies);
+                                    if let Some(ls) = ls_snap {
+                                        ctx.set_origin_storage(&origin_after, ls);
+                                    }
+                                    for (bn, bp) in bindings {
+                                        self.emit(BrowserEvent::RuntimeBindingCalled {
+                                            tab_id: tab_id.to_string(),
+                                            name: bn,
+                                            payload: bp,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(res);
+                }
+                _ => {}
+            }
+        }
 
         let res = {
             let mut t = tab_arc.lock();
@@ -1657,8 +2007,9 @@ impl BrowserFleet {
     pub fn get_computed_style(&self, tab_id: &str, node: NodeId) -> Result<Vec<(String, String)>> {
         let tab_arc = self.get_tab(tab_id)?;
         let ctx_id = tab_arc.lock().context_id.clone();
-        let profile = self.get_context(&ctx_id)?.profile.read().clone();
+        let base = self.get_context(&ctx_id)?.profile.read().clone();
         let mut t = tab_arc.lock();
+        let profile = t.profile_override.clone().unwrap_or(base);
         t.ensure_hot(&profile)?;
         let TabPayload::Hot(h) = &t.payload else {
             unreachable!()
@@ -1667,6 +2018,128 @@ impl BrowserFleet {
             .get(node)
             .map(|s| s.to_cdp_properties())
             .ok_or(NeroError::NodeNotFound(node.0))
+    }
+
+    pub fn get_matched_styles(
+        &self,
+        tab_id: &str,
+        node: NodeId,
+    ) -> Result<Vec<nero_style::MatchedRule>> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let base = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        let profile = t.profile_override.clone().unwrap_or(base);
+        t.ensure_hot(&profile)?;
+        let TabPayload::Hot(h) = &t.payload else {
+            unreachable!()
+        };
+        Ok(nero_style::StyleEngine::matched_rules_for_node(
+            &h.doc,
+            &h.external_sheets,
+            profile.viewport,
+            node,
+        ))
+    }
+
+    pub fn set_emulated_media(
+        &self,
+        tab_id: &str,
+        media: Option<&str>,
+        features: &[(String, String)],
+    ) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let base = self.get_context(&ctx_id)?.profile.read().clone();
+        let mut t = tab_arc.lock();
+        let mut p = t.profile_override.clone().unwrap_or(base);
+        if let Some(m) = media {
+            match m.to_ascii_lowercase().as_str() {
+                "print" => p.viewport.print_media = true,
+                "screen" | "" => p.viewport.print_media = false,
+                _ => {}
+            }
+        }
+        for (name, value) in features {
+            if name.eq_ignore_ascii_case("prefers-color-scheme") {
+                p.viewport.prefers_dark = value.eq_ignore_ascii_case("dark");
+            }
+        }
+        t.profile_override = Some(p.clone());
+        if let Some(sess) = &t.live_js {
+            sess.update_profile(p);
+        }
+        t.demote_to_warm();
+        Ok(())
+    }
+
+    pub fn add_binding(&self, tab_id: &str, name: &str) -> Result<()> {
+        let tab_arc = self.get_tab(tab_id)?;
+        let mut t = tab_arc.lock();
+        if !t.js_bindings.iter().any(|b| b == name) {
+            t.js_bindings.push(name.to_string());
+        }
+        if let Some(sess) = &t.live_js {
+            sess.add_binding(name);
+        }
+        Ok(())
+    }
+
+    pub fn save_profile(&self) -> Result<()> {
+        let dir = self.config.read().profile_dir.clone().ok_or_else(|| {
+            NeroError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no --profile-dir configured",
+            ))
+        })?;
+        let ctx = self.get_context("default")?;
+        let history: Vec<String> = self
+            .tabs
+            .read()
+            .values()
+            .flat_map(|t| {
+                t.lock()
+                    .history
+                    .iter()
+                    .map(|h| h.url.clone())
+                    .filter(|u| !u.starts_with("about:"))
+                    .collect::<Vec<_>>()
+            })
+            .take(512)
+            .collect();
+        let prof = PersistedProfile {
+            cookies: ctx.cookies.export_all(),
+            local_storage: ctx.origin_storage.read().clone(),
+            history,
+        };
+        ProfileStore::new(dir).save(&prof)
+    }
+
+    pub fn evict_excess_js_sessions(&self, cap: usize) -> usize {
+        let tabs: Vec<Arc<Mutex<Tab>>> = self.tabs.read().values().cloned().collect();
+        let mut live: Vec<(u64, Arc<Mutex<Tab>>)> = tabs
+            .into_iter()
+            .filter_map(|t| {
+                let g = t.lock();
+                if g.live_js.is_some() {
+                    Some((g.last_js_seq, Arc::clone(&t)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if live.len() <= cap {
+            return 0;
+        }
+        live.sort_by_key(|(seq, _)| *seq);
+        let to_evict = live.len() - cap;
+        let mut evicted = 0usize;
+        for (_, t) in live.into_iter().take(to_evict) {
+            if t.lock().evict_js() {
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     pub fn describe_dom_tree(&self, tab_id: &str, depth: i32) -> Result<serde_json::Value> {
@@ -2029,7 +2502,14 @@ impl BrowserFleet {
             }
         }
 
-        // Reclaim auxiliary caches automatically under Hard/Critical pressure
+        // Reclaim live JS sessions & auxiliary caches automatically under pressure
+        let js_cap = match pressure {
+            MemoryPressure::Normal => self.config.read().max_live_js_sessions,
+            MemoryPressure::Soft => (self.config.read().max_live_js_sessions / 2).max(2),
+            MemoryPressure::Hard => 2,
+            MemoryPressure::Critical => 0,
+        };
+        self.evict_excess_js_sessions(js_cap);
         if matches!(pressure, MemoryPressure::Hard | MemoryPressure::Critical) {
             self.http.cache.clear();
             SharedStylesheetCache::global().clear();

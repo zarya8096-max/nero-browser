@@ -233,6 +233,7 @@ fn event_tab_id(ev: &BrowserEvent) -> Option<&str> {
         | BrowserEvent::PageDialogOpening { tab_id, .. }
         | BrowserEvent::RuntimeConsoleApiCalled { tab_id, .. }
         | BrowserEvent::RuntimeExceptionThrown { tab_id, .. }
+        | BrowserEvent::RuntimeBindingCalled { tab_id, .. }
         | BrowserEvent::TargetCreated { tab_id, .. }
         | BrowserEvent::TargetDestroyed { tab_id } => Some(tab_id.as_str()),
         BrowserEvent::FetchRequestPaused { .. } => None,
@@ -360,6 +361,18 @@ fn browser_event_to_cdp(
             "params": {
                 "timestamp": 0.0,
                 "exceptionDetails": { "text": text, "lineNumber": 0, "columnNumber": 0 }
+            }
+        }),
+        BrowserEvent::RuntimeBindingCalled {
+            name,
+            payload,
+            ..
+        } if runtime_on => json!({
+            "method": "Runtime.bindingCalled",
+            "params": {
+                "name": name,
+                "payload": payload,
+                "executionContextId": 1
             }
         }),
         BrowserEvent::TargetCreated {

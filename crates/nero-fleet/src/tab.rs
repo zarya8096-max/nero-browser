@@ -4,10 +4,10 @@ use nero_core::{sym, BrowserProfile, NeroError, Result};
 use nero_dom::{parse_html, Document, NodeId, NodeKind};
 use nero_js::{
     ConsoleEntry, EvalResult, JsDialog, JsHostState, JsNetHandler, JsOptions, JsRuntime,
-    ScriptEntry,
+    JsSessionDelta, LiveJsSession, ScriptEntry,
 };
 use nero_layout::{render_pdf, render_png_with_options, render_svg, LayoutTree};
-use nero_net::{CookieJar, NetworkEntry};
+use nero_net::{encode_multipart_form, CookieJar, NetworkEntry};
 use nero_style::{query_selector, StyleEngine, StyleTree, Stylesheet};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -198,6 +198,9 @@ pub struct Tab {
     pub init_scripts: Vec<(String, String)>,
     pub dialogs: Vec<JsDialog>,
     pub child_frames: Vec<(String, String)>,
+    pub live_js: Option<LiveJsSession>,
+    pub js_bindings: Vec<String>,
+    pub last_js_seq: u64,
 }
 
 impl Tab {
@@ -234,7 +237,54 @@ impl Tab {
             init_scripts: Vec::new(),
             dialogs: Vec::new(),
             child_frames: Vec::new(),
+            live_js: None,
+            js_bindings: Vec::new(),
+            last_js_seq: 0,
         }
+    }
+
+    pub fn evict_js(&mut self) -> bool {
+        self.live_js.take().is_some()
+    }
+
+    pub fn apply_js_delta(&mut self, delta: JsSessionDelta, cookies: &CookieJar) -> Vec<(String, String)> {
+        self.url = delta.url.clone();
+        self.scroll_x = delta.scroll_x;
+        self.scroll_y = delta.scroll_y;
+        if let Some(ls) = delta.local_storage {
+            self.local_storage = ls;
+        }
+        if let Some(ss) = delta.session_storage {
+            self.session_storage = ss;
+        }
+        if let Ok(parsed_url) = Url::parse(&self.url) {
+            for sc in &delta.set_cookies {
+                cookies.parse_set_cookie(&parsed_url, sc);
+            }
+        }
+        for c in delta.console {
+            self.push_console(c);
+        }
+        self.dialogs.extend(delta.dialogs);
+        if let Some(new_doc) = delta.doc {
+            let sheets = self.external_sheets_cloned();
+            self.replace_loaded_doc(new_doc, sheets);
+        }
+        if !delta.history_urls.is_empty() && delta.history_urls.len() != self.history.len() {
+            let new_urls = delta.history_urls;
+            self.history = new_urls
+                .into_iter()
+                .enumerate()
+                .map(|(i, u)| HistoryEntry {
+                    id: (i + 1) as u32,
+                    url: u,
+                    title: self.title.clone(),
+                })
+                .collect();
+            self.next_history_id = self.history.len() as u32 + 1;
+            self.history_index = delta.history_index.min(self.history.len().saturating_sub(1));
+        }
+        delta.bindings
     }
 
     pub fn tier(&self) -> TabTier {
@@ -508,6 +558,7 @@ impl Tab {
         let compressed = doc.to_frozen_bytes().into_boxed_slice();
         self.last_response_body = None;
         self.response_bodies = None;
+        self.live_js = None;
         self.payload = TabPayload::Frozen {
             compressed_dom: compressed,
             raw_dom_bytes,
@@ -1030,6 +1081,14 @@ impl Tab {
         }
     }
 
+    pub fn resolve_target_pub(&mut self, target: &str, profile: &BrowserProfile) -> Result<NodeId> {
+        self.resolve_target(target, profile)
+    }
+
+    pub fn build_form_submission_pub(&mut self, trigger: NodeId) -> Option<FormSubmission> {
+        self.build_form_submission(trigger)
+    }
+
     fn resolve_target(&mut self, target: &str, profile: &BrowserProfile) -> Result<NodeId> {
         self.ensure_hot(profile)?;
         let TabPayload::Hot(h) = &self.payload else {
@@ -1117,20 +1176,35 @@ impl Tab {
         }
 
         if method == "POST" {
-            let mut dummy = Url::parse("http://localhost/").unwrap();
-            {
-                let mut qp = dummy.query_pairs_mut();
-                for (k, v) in pairs {
-                    qp.append_pair(&k, &v);
+            let enctype = doc
+                .get_attr_str(form, "enctype")
+                .unwrap_or("application/x-www-form-urlencoded")
+                .to_ascii_lowercase();
+            if enctype.contains("multipart/form-data") {
+                let boundary = format!("----NeroForm{}", uuid::Uuid::new_v4().simple());
+                let (ct, body) = encode_multipart_form(&pairs, &boundary);
+                Some(FormSubmission {
+                    url: target_url.to_string(),
+                    method: "POST".into(),
+                    content_type: Some(ct),
+                    body: Some(body),
+                })
+            } else {
+                let mut dummy = Url::parse("http://localhost/").unwrap();
+                {
+                    let mut qp = dummy.query_pairs_mut();
+                    for (k, v) in pairs {
+                        qp.append_pair(&k, &v);
+                    }
                 }
+                let body = dummy.query().unwrap_or("").as_bytes().to_vec();
+                Some(FormSubmission {
+                    url: target_url.to_string(),
+                    method: "POST".into(),
+                    content_type: Some("application/x-www-form-urlencoded".into()),
+                    body: Some(body),
+                })
             }
-            let body = dummy.query().unwrap_or("").as_bytes().to_vec();
-            Some(FormSubmission {
-                url: target_url.to_string(),
-                method: "POST".into(),
-                content_type: Some("application/x-www-form-urlencoded".into()),
-                body: Some(body),
-            })
         } else {
             if !pairs.is_empty() {
                 let mut qp = target_url.query_pairs_mut();
@@ -1176,28 +1250,43 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+pub fn origin_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| !o.is_empty() && o != "null")
+        .unwrap_or_default()
+}
+
 pub fn collect_inline_scripts(doc: &Document) -> Vec<ScriptEntry> {
-    doc.descendants(doc.root())
-        .filter(|&id| {
-            let n = doc.node(id);
-            n.kind == NodeKind::Element
-                && n.tag == sym::SCRIPT
-                && !doc.has_attr(id, sym::SRC)
-                && is_js_script_type(doc.get_attr(id, sym::TYPE))
-        })
-        .enumerate()
-        .filter_map(|(idx, id)| {
-            let src = doc.text_content(id);
-            if src.trim().is_empty() || src.len() > 256 * 1024 {
-                None
-            } else {
-                Some(ScriptEntry {
-                    source: src,
-                    origin: format!("inline-script#{idx}"),
-                })
-            }
-        })
-        .collect()
+    let mut classic = Vec::new();
+    let mut modules = Vec::new();
+    let mut idx = 0usize;
+    for id in doc.descendants(doc.root()) {
+        let n = doc.node(id);
+        if n.kind != NodeKind::Element || n.tag != sym::SCRIPT || doc.has_attr(id, sym::SRC) {
+            continue;
+        }
+        let ty = doc.get_attr(id, sym::TYPE);
+        if !is_js_script_type(ty) {
+            continue;
+        }
+        let src = doc.text_content(id);
+        if src.trim().is_empty() || src.len() > 256 * 1024 {
+            continue;
+        }
+        let is_mod = ty
+            .map(|t| t.trim().eq_ignore_ascii_case("module"))
+            .unwrap_or(false);
+        if is_mod {
+            modules.push(ScriptEntry::module(src, format!("inline-module#{idx}")));
+        } else {
+            classic.push(ScriptEntry::classic(src, format!("inline-script#{idx}")));
+        }
+        idx += 1;
+    }
+    classic.extend(modules);
+    classic
 }
 
 pub fn is_js_script_type(ty: Option<&str>) -> bool {

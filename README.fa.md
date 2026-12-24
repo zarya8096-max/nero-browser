@@ -7,8 +7,9 @@
 **هزاران تب همزمان، با مصرف رم زیر ۱ گیگابایت — همراه با کیفیت، ساختار و پروتکل‌های کرومیوم.**
 
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![Version](https://img.shields.io/badge/version-v0.3.0-purple.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/CDP-v1.3%20%2B%20MCP-blue.svg)](docs/CDP_COMPATIBILITY.md)
-[![Tests](https://img.shields.io/badge/tests-32%20passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-59%20passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -19,9 +20,9 @@
 
 اما ربات‌ها و ایجنت‌های هوش مصنوعی نیازی به رندر ۴K روی کارت گرافیک ندارند؛ آن‌ها به **هوش، ساختار و استانداردهای کرومیوم** در مقیاس بالا نیاز دارند:
 
-- ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `58.28 MB` رم واقعی (`5.25 KB` به ازای هر تب!)** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا (~۲۱۰ مگابایت HTML خام) در تنها `151.79 MB` رم!**
-- ✅ **کنترلر سخت سقف رم (`--max-memory-mb 900`)** با رصد لحظه‌ای RSS سیستم‌عامل
-- ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در ۱۴ دامنه + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
+- ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `58.28 MB` رم واقعی (`5.46 KB` دلتای RSS به ازای هر تب!)** با سرعت **`3,835–5,123` تب/ثانیه** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا در `151.79 MB` رم!**
+- ✅ **کنترلر سخت سقف رم (`--max-memory-mb 900`)** با رصد لحظه‌ای RSS سیستم‌عامل و سقف `LiveJS` (`--max-live-js 16`)
+- ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (شامل `Target.setAutoAttach` flatten، `Emulation.setEmulatedMedia`، `Runtime.addBinding`، `DOM.getContentQuads`، `CSS.getMatchedStylesForNode`، `Page.getResourceTree` و `Nero.saveProfile`) + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
 - ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۴ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision، جست‌وجوی وب و ماکروهای چندمرحله‌ای!)
 - ✅ **مقاله‌خوان فوق‌سریع + جست‌وجوی وب و تصاویر با دقت بالا** (`wikipedia` فارسی/جهانی، `hn`، `arxiv`، `wikimedia`، `nasa`، و جست‌وجوی داخلی ناوگان تب‌ها)
 
@@ -31,14 +32,13 @@
 
 تست‌شده روی صفحات کامل HTML5 (هر صفحه شامل CSS، JSON-LD، OpenGraph، فرم جستجو، جدول، المان‌های مخفی `display: none` و ۲۹ المان تعاملی `@ref`):
 
-| تعداد تب باز همزمان | مصرف رم واقعی (OS RSS) | میانگین رم هر تب | تقسیم لایه‌ها (Hot / Warm / LZ4-Frozen) | درصد از سقف ۹۰۰ MB | وضعیت |
+| تعداد تب باز همزمان | مصرف رم واقعی (OS RSS) | دلتای RSS هر تب | تقسیم لایه‌ها (Hot / Warm / LZ4-Frozen) | درصد از سقف ۹۰۰ MB | وضعیت |
 |---:|---:|---:|---|---:|:---:|
-| **1,000 تب** | **26.72 MB** | ~20 KB | 20 / 126 / 854 | **3.0%** | ✅ زیر ۱ گیگ |
-| **2,000 تب** | **37.91 MB** | 15.66 KB | 30 / 126 / 1,844 | **4.2%** | ✅ زیر ۱ گیگ |
-| **5,000 تب** | **67.79 MB** | 12.36 KB | 32 / 129 / 4,839 | **7.5%** | ✅ زیر ۱ گیگ |
-| **10,000 تب** | **58.28 MB** | **5.25 KB** | 32 / 129 / 9,839 | **6.5%** | ✅ زیر ۱ گیگ |
+| **2,000 تب** | **27.51 MB** | 11.47 KB | 32 / 129 / 1,839 | **3.1%** | ✅ زیر ۱ گیگ |
+| **5,000 تب** | **38.84 MB** | 6.90 KB | 32 / 129 / 4,839 | **4.3%** | ✅ زیر ۱ گیگ |
+| **10,000 تب** | **58.28 MB** | **5.46 KB** | 32 / 129 / 9,839 | **6.5%** | ✅ زیر ۱ گیگ |
 
-> سرعت ساخت و پارس تب‌ها به **۸۵۵ تب در ثانیه** (حتی در بیلد Debug روی ARM64) و زمان اجرای کوئری جاوااسکریپت روی DOM به **۰.۸۹ میلی‌ثانیه** می‌رسد.
+> حجم باینری Release (`v0.3.0` روی ARM64): **`11 MB`** | سرعت ساخت و پارس تب‌ها: **`3,835` تا `5,123` تب در ثانیه** | زمان اجرای کوئری JS روی DOM: **`~15.5–15.9 ms`**.
 >
 > **آزمون صفحات واقعی و سنگین (صفحات ۱.۰۵ مگابایتی ویکی‌پدیا با ۱۹٬۴۶۱ گره DOM):**
 > - **۵۱ صفحه ۱+ مگابایتی ویکی‌پدیا (فریز‌شده):** فقط **`34.96 MB`** رم واقعی (`293 KB` برای هر صفحه — در برابر ~۱۵ گیگابایت در کرومیوم!)
@@ -54,7 +54,7 @@
    - **Hot:** DOM + Style + Layout + AXTree آماده (حداکثر چند ده تب فعال).
    - **Warm:** فقط Arena DOM (Layout و AXTree هنگام نیاز زیر چند میلی‌ثانیه بازسازی می‌شوند).
    - **Frozen:** کل DOM با کدک Pure-Rust LZ4 فشرده شده و به **۳ تا ۱۲ کیلوبایت** می‌رسد و روی هر درخواست به‌صورت شفاف و خودکار بیدار می‌شود!
-4. **موتور جاوااسکریپت با ۰ بایت رم در حالت Idle:** به‌جای نگه داشتن هزاران V8 Isolate در رم، موتور `nero-js` فقط لحظه اجرا به تب متصل می‌شود و پس از ثبت تغییرات DOM، `localStorage` و کوکی‌ها، حافظه‌اش کاملاً آزاد می‌شود.
+4. **نشست زنده QuickJS-NG با ۰ بایت رم روی تب‌های Warm/Frozen (`LiveJsSession`):** تب‌های تعاملی فعال (تا سقف `--max-live-js 16`) Closureها، تایمرها، `MutationObserver` و Listenerهای `event.preventDefault()` را بین `navigate`، `click`، `type`/`select` و `eval` زنده نگه می‌دارند؛ به‌محض Eviction LRU یا `freeze()` حافظه JS کاملاً آزاد می‌شود تا هزاران تب بدون سربار باقی بمانند.
 5. **کَش‌های اشتراکی با سقف سخت:** استایل‌شیت‌های مشترک با SHA-256 یک بار پارس می‌شوند و کَش تصاویر (`BoundedImageCache`) سقف سخت **۱۶ مگابایت** روی کل ناوگان دارد.
 
 ---
@@ -63,10 +63,10 @@
 
 ### 1. دقت و سازگاری در سطح کرومیوم
 - **پارسر HTML5 و انکدینگ فارسی/جهانی:** پشتیبانی از ۱۴۰+ انتیتی HTML5 (از جمله نیم‌فاصله `&zwnj;`)، دیکودر Pure-Rust برای **UTF-8 / Windows-1252 / Windows-1256 (سایت‌های قدیمی فارسی)**، ریدایرکت خودکار `<meta http-equiv="refresh">` و رفتار دقیق فرم‌ها (`<select>`، گروه رادیوها، `<fieldset disabled>` و `[inert]`).
-- **موتور CSS3/4 و Layout بدون GPU:** پشتیبانی از متغیرهای CSS (`--var` / `var()`), کلاس‌های Escapeشده **Tailwind** (مثل `.w-1\/2`), `calc()`، `rgb()/rgba()/hsl()`، `@media`، `box-sizing`، Containing Block واقعی برای `position: absolute/fixed/relative`، چیدمان افقی جدول و `display: grid`، تشخیص دقیق `.sr-only` و اسکرین‌شات PNG/SVG بدون نیاز به GPU/Skia.
+- **موتور CSS3/4 و Layout هم‌تراز با Blink (بدون GPU):** Flexbox Level 1 (`row`/`column`/`wrap`/`order`/`flex`/`justify-content`/`align-items`/`gap`), CSS Grid (`px`/`%`/`fr`/`auto`/`repeat`/`span`), جریان افقی inline و wrapping، margin collapsing عمودی، `margin: 0 auto`، جداول هم‌ستون (`colspan`)، ترتیب رسم و hit-test با `z-index`، `transform: translate`، `calc()`/`min()`/`max()`/`clamp()`، `@media prefers-color-scheme`/height/orientation، اسکرین‌شات PNG/SVG با `border-radius`/`box-shadow`/`opacity` و خروجی PDF 1.4 با فونت `Courier` و شماره‌صفحه.
 - **درخت دسترسی کرومیوم (`AXTree`) و شناسه‌های `@e1`:** خروجی استاندارد `Accessibility.getFullAXTree` همراه با `AccName 1.2` و `aria-describedby` برای کاهش ۹۰ درصدی مصرف توکن LLM.
-- **موتور جاوااسکریپت ES6+ امن (`nero-js`):** پشتیبانی از `this`، Function Hoisting، Destructuring، Spread، `switch`، `do..while`، `Map`/`Set`، `URLSearchParams`، `closest`/`matches`/`contains`، `insertAdjacentHTML`/`outerHTML`، زنجیره‌سازی `new Ctor().prop`، `Promise.resolve().then()`، `addEventListener`، و سندباکس سختگیرانه بودجه گام (بدون امکان فرار در `try/catch`).
-- **استک شبکه TLS 1.3 با پروفایل Chrome 134:** ترتیب دقیق هدرهای کروم (`Sec-CH-UA`, `Sec-Fetch-*`)، کوکی‌جار دقیق RFC 6265 (پشتیبانی `Expires`/`Max-Age` و مرز مسیر) برای هر `BrowserContext`، فرم‌های واقعی HTML5 (`POST`/`GET`)، کلیک روی `<label>` و لینک‌های `javascript:`، دیکودر Pure-Rust `gzip`/`deflate`، قوانین مسدودسازی/ماک و جست‌وجوی وب باز (`wikipedia`, `hn`, `arxiv`, `fleet`).
+- **موتور جاوااسکریپت QuickJS-NG ES2023+ زنده (`nero-js`):** ES Modules واقعی (`<script type="module">`, `import`/`export`, `with { type: "json" }`, ماژول `data:`), WebCrypto `crypto.subtle.digest` (SHA-256/384/512)، `FormData(form)`، `ResizeObserver`/`IntersectionObserver`، `customElements`/`attachShadow`، `MessageEvent`/`postMessage`، `fetch()`/`XMLHttpRequest` و سندباکس حافظه و تایم‌اوت.
+- **استک شبکه TLS 1.3 + HTTP/2 و پروفایل ماندگار (`nero-net`):** دیکودر `gzip`/`deflate`/`brotli`/`zstd`، کش **RFC 9111** (`Cache-Control: no-store|no-cache|max-age`, `ETag`/`If-None-Match`, `304 Not Modified`)، محاسبه `Sec-Fetch-Site`، کوکی‌جار **RFC 6265bis** (`__Secure-`/`__Host-`)، `multipart/form-data`، اشتراک `localStorage` روی یک Origin بین تب‌ها، ذخیره اتمی پروفایل با `--profile-dir` و `POST /v1/profile/save`، قوانین مسدودسازی/ماک و جست‌وجوی وب باز (`wikipedia`, `hn`, `arxiv`, `fleet`).
 
 ### 2. ابزارهای تخصصی ایجنت‌های هوش مصنوعی
 - **مقاله‌خوان فوق‌سریع (`Readability`) + خواندن موازی دسته‌ای:** حذف خودکار منوها، سایدبارها، دکمه‌های ویرایش (`.mw-editsection`) و تبلیغات مستقیم از روی Arena DOM، استخراج عنوان دقیق، نویسنده، زمان مطالعه، تخمین توکن LLM، جداول GFM Markdown، لیست‌ها، بلوک‌های کد، نقل‌قول‌ها و پشتیبانی از `articleBody` در JSON-LD برای صفحات SPA.
@@ -97,7 +97,7 @@ cargo build --release --bin nero-browser
 
 ### اجرای سرور کامل (Dashboard + CDP v1.3 + REST API + HTTP MCP + Prometheus)
 ```bash
-./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900
+./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900 --max-live-js 16 --profile-dir ./nero-profile
 ```
 
 ### استفاده سریع از خط فرمان (CLI)
@@ -142,15 +142,17 @@ nero-browser eval https://example.com "document.title"
 |---|---|
 | `nero-core` | اینترنر سراسری رشته‌ها، فشرده‌ساز Pure-Rust LZ4، مانیتور RSS و پروفایل‌های Chrome 134 |
 | `nero-dom` | Flat Arena DOM، پارسر HTML5، دیکودر ۱۴۰+ Entity و اسنپ‌شات باینری |
-| `nero-style` | پارسر و سلکتور CSS3/4، متغیرهای CSS، Tailwind escapes، کَش اشتراکی SHA-256 |
-| `nero-layout` | موتور Layout بدون GPU، Containing Block، Grid/Table و رندرر PNG/SVG |
+| `nero-style` | پارسر و سلکتور CSS3/4، `calc()`/`min()`/`max()`/`clamp()`، `@media prefers-color-scheme`، کَش اشتراکی SHA-256 |
+| `nero-layout` | Flexbox Level 1، CSS Grid، inline flow، جداول هم‌ستون، `z-index` و رندرر PNG/SVG + PDF 1.4 |
 | `nero-ax` | درخت دسترسی کرومیوم AXTree، AccName 1.2، مقاله‌خوان Readability و تشخیص‌گر Gate |
-| `nero-js` | موتور جاوااسکریپت ES6+ با ۰ بایت رم در حالت Idle و بایندینگ کامل DOM/BOM |
-| `nero-net` | کلاینت async HTTP/1.1 + TLS 1.3، کوکی‌جار RFC 6265، دیکودر gzip/Windows-1256، کَش ۱۶MB تصاویر |
-| `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، کنترلر سقف رم و پل Chromium |
-| `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در ۱۴ دامنه |
+| `nero-js` | نشست‌های زنده QuickJS-NG ES2023+، ES Modules، WebCrypto، Observerها و سندباکس |
+| `nero-net` | کلاینت async TLS 1.3 + HTTP/2، کش RFC 9111 (`ETag`/`304`)، کوکی RFC 6265bis، `ProfileStore` و کَش ۱۶MB تصاویر |
+| `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، `localStorage` مشترک روی Origin، LRU `LiveJsSession` و پل Chromium |
+| `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (سازگار با Playwright/Puppeteer) |
 | `nero-mcp` | سرور بومی Model Context Protocol با ۲۴ ابزار و پشتیبانی Vision |
 | `nero-cli` | باینری `nero-browser`، REST API، داشبورد زنده و بنچمارکر |
+
+> **محدودیت‌های آگاهانه:** Nero Browser یک موتور Headless در Rust برای اتوماسیون و مقیاس هزاران تب است و در حال حاضر شامل رندر فونت وب/RTL با Skia/HarfBuzz، WebGL/WebGPU، WebRTC، Service Worker، IndexedDB، پخش ویدئوی HTML5 یا دور زدن کپچا نیست (برای صفحات نادر GPU/WebGL از `--chromium-bridge` استفاده کنید).
 
 ---
 

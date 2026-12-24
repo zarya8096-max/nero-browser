@@ -1,11 +1,11 @@
 use crate::layout::LayoutTree;
 use nero_core::sym;
 use nero_dom::{Document, NodeId};
-use nero_style::{Color, StyleTree};
+use nero_style::{Color, StyleTree, TextAlign};
 use std::collections::HashMap;
 
-/// Renders a crisp, lightweight SVG DOM screenshot with optional `@ref` overlays.
-/// Zero GPU/Skia dependencies, ideal for debugging and vision-capable agent verification.
+/// Renders a high-fidelity SVG DOM screenshot with rounded borders, actual colors,
+/// typography scaling, `opacity`, `text-align`, and optional `@ref` overlays.
 pub fn render_svg(
     doc: &Document,
     styles: &StyleTree,
@@ -27,31 +27,58 @@ pub fn render_svg(
         }
         let Some(st) = styles.get(id) else { continue };
         let r = lb.rect;
+        let rx = st.border_radius.min(r.width * 0.5).min(r.height * 0.5);
+        let op_attr = if st.opacity < 0.999 {
+            format!(" opacity=\"{:.2}\"", st.opacity)
+        } else {
+            String::new()
+        };
 
+        if st.box_shadow {
+            svg.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"rgba(15,23,42,0.12)\"/>",
+                r.x + 2.0, r.y + 3.0, r.width, r.height, rx
+            ));
+        }
         if st.background_color.a > 0 {
             svg.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"{}\"/>",
-                r.x,
-                r.y,
-                r.width,
-                r.height,
-                st.background_color.to_css_string()
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{:.1}\" fill=\"{}\"{op_attr}/>",
+                r.x, r.y, r.width, r.height, rx, st.background_color.to_css_string()
             ));
         }
 
         let tag = doc.node(id).tag;
-        let is_control = matches!(tag, sym::INPUT | sym::BUTTON | sym::SELECT | sym::TEXTAREA);
-        if is_control || st.border_width.top > 0.0 || st.border_width.left > 0.0 {
+        if tag == sym::HR {
             svg.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"1\" rx=\"3\"/>",
-                r.x, r.y, r.width, r.height
+                "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
+                r.x, r.y, r.x + r.width, r.y, st.border_color.to_css_string()
             ));
+            continue;
+        }
+        let is_control = matches!(tag, sym::INPUT | sym::BUTTON | sym::SELECT | sym::TEXTAREA);
+        if is_control
+            || st.border_width.top > 0.0
+            || st.border_width.left > 0.0
+            || st.border_width.right > 0.0
+            || st.border_width.bottom > 0.0
+        {
+            let sw = st
+                .border_width
+                .top
+                .max(st.border_width.left)
+                .max(if is_control { 1.0 } else { 0.0 });
+            if sw > 0.0 {
+                svg.push_str(&format!(
+                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.1}\" rx=\"{:.1}\"{op_attr}/>",
+                    r.x, r.y, r.width, r.height, st.border_color.to_css_string(), sw, rx
+                ));
+            }
         }
 
         if tag == sym::IMG {
             svg.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#f1f5f9\" stroke=\"#cbd5e1\"/>",
-                r.x, r.y, r.width, r.height
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#f1f5f9\" stroke=\"#cbd5e1\" rx=\"{:.1}\"/>",
+                r.x, r.y, r.width, r.height, rx
             ));
             let alt = doc.get_attr(id, sym::ALT).unwrap_or("img");
             if !alt.is_empty() {
@@ -68,13 +95,20 @@ pub fn render_svg(
         let direct_text = direct_label_text(doc, id);
         if !direct_text.is_empty() {
             let escaped = xml_escape(&direct_text);
+            let (tx, anchor) = match st.text_align {
+                TextAlign::Center => (r.x + r.width * 0.5, "middle"),
+                TextAlign::Right => (r.x + r.width - 6.0, "end"),
+                _ => (r.x + 6.0, "start"),
+            };
+            let weight = if st.font_weight >= 600 { " font-weight=\"bold\"" } else { "" };
+            let deco = if st.text_decoration_underline { " text-decoration=\"underline\"" } else { "" };
             svg.push_str(&format!(
-                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"{:.0}\" fill=\"{}\">{}</text>",
-                r.x + 6.0,
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-family=\"{}\" font-size=\"{:.0}\"{weight}{deco} fill=\"{}\"{op_attr}>{escaped}</text>",
+                tx,
                 r.y + st.font_size + 4.0,
-                st.font_size.min(28.0),
-                st.color.to_css_string(),
-                escaped
+                xml_escape(&st.font_family),
+                st.font_size.min(48.0),
+                st.color.to_css_string()
             ));
         }
 
@@ -108,7 +142,8 @@ pub fn render_png(
     render_png_with_options(doc, styles, layout, refs, 0.0, false)
 }
 
-/// Renders a PNG screenshot supporting vertical scroll offset and `full_page` capture.
+/// Renders a PNG screenshot supporting `scroll_y`, `full_page`, rounded corners, `opacity`,
+/// per-side `border-color`/`border-width`, `box-shadow`, `overflow` clip, and wrapped text.
 pub fn render_png_with_options(
     doc: &Document,
     styles: &StyleTree,
@@ -144,91 +179,106 @@ pub fn render_png_with_options(
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
+        let radius = st.border_radius.min(lb.rect.width * 0.5).min(lb.rect.height * 0.5);
+        let op = st.opacity.clamp(0.0, 1.0);
+        let with_op = |c: Color| Color {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            a: ((c.a as f32) * op).round().clamp(0.0, 255.0) as u8,
+        };
+
+        if st.box_shadow {
+            blend_rounded_rect(
+                &mut fb,
+                w,
+                h,
+                x0.saturating_add(2),
+                y0.saturating_add(3),
+                x1.saturating_add(2).min(w),
+                y1.saturating_add(3).min(h),
+                radius,
+                with_op(Color { r: 15, g: 23, b: 42, a: 32 }),
+            );
+        }
 
         if st.background_color.a > 0 {
-            blend_rect(&mut fb, w, h, x0, y0, x1, y1, st.background_color);
+            blend_rounded_rect(&mut fb, w, h, x0, y0, x1, y1, radius, with_op(st.background_color));
         }
 
         let tag = doc.node(id).tag;
+        if tag == sym::HR {
+            blend_rect(&mut fb, w, h, x0, y0, x1, (y0 + 1).min(h), with_op(st.border_color));
+            continue;
+        }
         if tag == sym::IMG {
-            blend_rect(
-                &mut fb,
-                w,
-                h,
-                x0,
-                y0,
-                x1,
-                y1,
-                Color { r: 241, g: 245, b: 249, a: 255 },
+            blend_rounded_rect(
+                &mut fb, w, h, x0, y0, x1, y1, radius,
+                with_op(Color { r: 241, g: 245, b: 249, a: 255 }),
             );
-            stroke_rect(
-                &mut fb,
-                w,
-                h,
-                x0,
-                y0,
-                x1,
-                y1,
-                Color { r: 148, g: 163, b: 184, a: 255 },
-            );
+            stroke_rect(&mut fb, w, h, x0, y0, x1, y1, with_op(Color { r: 148, g: 163, b: 184, a: 255 }));
             let alt = doc.get_attr(id, sym::ALT).unwrap_or("[img]");
             if !alt.is_empty() && x0 + 6 < w && y0 + 8 < h {
                 draw_ascii_text(
-                    &mut fb,
-                    w,
-                    h,
-                    x0 + 4,
-                    y0 + 6,
-                    alt,
-                    Color { r: 71, g: 85, b: 105, a: 255 },
-                    x1,
+                    &mut fb, w, h, x0 + 4, y0 + 6, alt,
+                    with_op(Color { r: 71, g: 85, b: 105, a: 255 }), x1,
                 );
             }
             continue;
         }
 
-        if matches!(tag, sym::INPUT | sym::BUTTON | sym::SELECT | sym::TEXTAREA | sym::A) {
-            let border_col = if tag == sym::A {
-                Color::LINK_BLUE
-            } else {
-                Color { r: 100, g: 116, b: 139, a: 255 }
-            };
-            stroke_rect(&mut fb, w, h, x0, y0, x1, y1, border_col);
+        let is_ctrl = matches!(tag, sym::INPUT | sym::BUTTON | sym::SELECT | sym::TEXTAREA);
+        if is_ctrl {
+            stroke_rect(&mut fb, w, h, x0, y0, x1, y1, with_op(st.border_color));
         } else if st.border_width.top > 0.0
             || st.border_width.right > 0.0
             || st.border_width.bottom > 0.0
             || st.border_width.left > 0.0
         {
-            stroke_rect(
-                &mut fb,
-                w,
-                h,
-                x0,
-                y0,
-                x1,
-                y1,
-                Color { r: 203, g: 213, b: 225, a: 255 },
-            );
+            let bc = with_op(st.border_color);
+            if st.border_width.top > 0.0 {
+                blend_rect(&mut fb, w, h, x0, y0, x1, (y0 + st.border_width.top as usize).max(y0 + 1).min(h), bc);
+            }
+            if st.border_width.bottom > 0.0 {
+                let bh = (st.border_width.bottom as usize).max(1);
+                blend_rect(&mut fb, w, h, x0, y1.saturating_sub(bh), x1, y1, bc);
+            }
+            if st.border_width.left > 0.0 {
+                blend_rect(&mut fb, w, h, x0, y0, (x0 + st.border_width.left as usize).max(x0 + 1).min(w), y1, bc);
+            }
+            if st.border_width.right > 0.0 {
+                let bw = (st.border_width.right as usize).max(1);
+                blend_rect(&mut fb, w, h, x1.saturating_sub(bw), y0, x1, y1, bc);
+            }
         }
 
         let label = direct_label_text(doc, id);
         if !label.is_empty() && x0 + 6 < w && y0 + 8 < h {
-            draw_ascii_text(&mut fb, w, h, x0 + 4, y0 + 6, &label, st.color, x1);
+            let avail_px = x1.saturating_sub(x0 + 8);
+            let max_cols = (avail_px / 6).max(1);
+            let mut ty = y0 + 6;
+            for line in wrap_text(&label, max_cols).into_iter().take(8) {
+                if ty + 7 >= y1.min(h) {
+                    break;
+                }
+                let lx = match st.text_align {
+                    TextAlign::Center => x0 + avail_px.saturating_sub(line.len() * 6) / 2 + 4,
+                    TextAlign::Right => x1.saturating_sub(line.len() * 6 + 4).max(x0 + 2),
+                    _ => x0 + 4,
+                };
+                draw_ascii_text(&mut fb, w, h, lx, ty, &line, with_op(st.color), x1);
+                if st.text_decoration_underline {
+                    let ul_end = (lx + line.len() * 6).min(x1);
+                    blend_rect(&mut fb, w, h, lx, (ty + 8).min(h - 1), ul_end, (ty + 9).min(h), with_op(st.color));
+                }
+                ty += 10;
+            }
         }
 
         if let Some(ref_id) = refs.get(&id) {
             let bw = (ref_id.len() * 6 + 4).min(w.saturating_sub(x0));
             let bh = 11.min(h.saturating_sub(y0));
-            blend_rect(
-                &mut fb,
-                w,
-                h,
-                x0,
-                y0,
-                x0 + bw,
-                y0 + bh,
-                Color { r: 37, g: 99, b: 235, a: 230 },
-            );
+            blend_rect(&mut fb, w, h, x0, y0, x0 + bw, y0 + bh, Color { r: 37, g: 99, b: 235, a: 230 });
             draw_ascii_text(&mut fb, w, h, x0 + 2, y0 + 2, ref_id, Color::WHITE, x0 + bw);
         }
     }
@@ -236,13 +286,22 @@ pub fn render_png_with_options(
     encode_png(w as u32, h as u32, &fb)
 }
 
-/// Pure-Rust valid PDF 1.4 generator for CDP `Page.printToPDF` (zero Chromium/Skia dependency).
+#[derive(Clone, Copy)]
+enum PdfLineKind {
+    Heading,
+    Body,
+    Code,
+    Rule,
+}
+
+/// Pure-Rust valid PDF 1.4 generator for CDP `Page.printToPDF` with headings, monospace code blocks,
+/// table rows, horizontal rules, and page numbers (`Page X of Y`).
 pub fn render_pdf(doc: &Document, title: &str, url: &str) -> Vec<u8> {
-    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut lines: Vec<(PdfLineKind, String)> = Vec::new();
     let heading = if title.is_empty() { url } else { title };
-    lines.push((true, pdf_sanitize(heading)));
-    lines.push((false, pdf_sanitize(url)));
-    lines.push((false, String::new()));
+    lines.push((PdfLineKind::Heading, pdf_sanitize(heading)));
+    lines.push((PdfLineKind::Body, pdf_sanitize(url)));
+    lines.push((PdfLineKind::Rule, String::new()));
 
     let root = doc.body().unwrap_or_else(|| doc.root());
     for id in doc.descendants(root) {
@@ -250,50 +309,109 @@ pub fn render_pdf(doc: &Document, title: &str, url: &str) -> Vec<u8> {
         if n.kind != nero_dom::NodeKind::Element {
             continue;
         }
-        let is_heading = matches!(n.tag, sym::H1 | sym::H2 | sym::H3);
-        let is_block = is_heading || matches!(n.tag, sym::P | sym::LI | sym::BLOCKQUOTE | sym::PRE);
-        if is_block {
+        if n.tag == sym::HR {
+            lines.push((PdfLineKind::Rule, String::new()));
+        } else if matches!(n.tag, sym::H1 | sym::H2 | sym::H3) {
             let raw = doc.inner_text(id);
-            for wrapped in wrap_text(&pdf_sanitize(&raw), if is_heading { 64 } else { 88 }) {
-                lines.push((is_heading, wrapped));
+            for wrapped in wrap_text(&pdf_sanitize(&raw), 62) {
+                lines.push((PdfLineKind::Heading, wrapped));
             }
-            lines.push((false, String::new()));
+            lines.push((PdfLineKind::Body, String::new()));
+        } else if n.tag == sym::PRE {
+            for ln in doc.inner_text(id).lines().take(64) {
+                let s = pdf_sanitize(ln);
+                for wrapped in wrap_text(&s, 84) {
+                    lines.push((PdfLineKind::Code, wrapped));
+                }
+            }
+            lines.push((PdfLineKind::Body, String::new()));
+        } else if n.tag == sym::TR {
+            let cells: Vec<String> = doc
+                .children(id)
+                .filter(|&c| matches!(doc.node(c).tag, sym::TD | sym::TH))
+                .map(|c| pdf_sanitize(&doc.inner_text(c)))
+                .collect();
+            if !cells.is_empty() {
+                for wrapped in wrap_text(&cells.join(" | "), 88) {
+                    lines.push((PdfLineKind::Body, wrapped));
+                }
+            }
+        } else if matches!(n.tag, sym::P | sym::LI | sym::BLOCKQUOTE) {
+            let raw = doc.inner_text(id);
+            let prefix = if n.tag == sym::LI { "- " } else if n.tag == sym::BLOCKQUOTE { "> " } else { "" };
+            for (i, wrapped) in wrap_text(&pdf_sanitize(&raw), 86).into_iter().enumerate() {
+                let text = if i == 0 { format!("{prefix}{wrapped}") } else { wrapped };
+                lines.push((PdfLineKind::Body, text));
+            }
+            lines.push((PdfLineKind::Body, String::new()));
         }
-        if lines.len() > 2500 {
+        if lines.len() > 3000 {
             break;
         }
     }
 
-    // Paginate ~48 lines per US Letter page (612 x 792 pt)
-    let per_page = 48usize;
-    let chunks: Vec<&[(bool, String)]> = if lines.is_empty() {
+    let per_page = 46usize;
+    let chunks: Vec<&[(PdfLineKind, String)]> = if lines.is_empty() {
         vec![&[]]
     } else {
         lines.chunks(per_page).collect()
     };
+    let total_pages = chunks.len();
 
     let mut objects: Vec<Vec<u8>> = vec![
-        Vec::new(), // 1: Catalog placeholder
-        Vec::new(), // 2: Pages placeholder
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(),
+        Vec::new(), // 1: Catalog
+        Vec::new(), // 2: Pages
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),      // 3: /F1
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec(), // 4: /F2
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec(),        // 5: /F3
     ];
 
     let mut page_ids = Vec::new();
-    for chunk in chunks {
-        let mut content = String::from("BT\n");
+    for (pidx, chunk) in chunks.iter().enumerate() {
+        let mut content = String::new();
         let mut y = 748i32;
-        for (bold, text) in chunk {
-            if !text.is_empty() {
-                let (font, size) = if *bold { ("/F2", 14) } else { ("/F1", 10) };
-                content.push_str(&format!(
-                    "{font} {size} Tf 48 {y} Td ({}) Tj -48 -{y} Td\n",
-                    pdf_escape(text)
-                ));
+        for (kind, text) in *chunk {
+            match kind {
+                PdfLineKind::Rule => {
+                    content.push_str(&format!("0.75 w 48 {y} m 564 {y} l S\n"));
+                    y -= 12;
+                }
+                PdfLineKind::Heading => {
+                    if !text.is_empty() {
+                        content.push_str(&format!(
+                            "BT /F2 14 Tf 48 {y} Td ({}) Tj ET\n",
+                            pdf_escape(text)
+                        ));
+                    }
+                    y -= 19;
+                }
+                PdfLineKind::Code => {
+                    if !text.is_empty() {
+                        content.push_str(&format!(
+                            "BT /F3 9 Tf 56 {y} Td ({}) Tj ET\n",
+                            pdf_escape(text)
+                        ));
+                    }
+                    y -= 12;
+                }
+                PdfLineKind::Body => {
+                    if !text.is_empty() {
+                        content.push_str(&format!(
+                            "BT /F1 10 Tf 48 {y} Td ({}) Tj ET\n",
+                            pdf_escape(text)
+                        ));
+                    }
+                    y -= 14;
+                }
             }
-            y -= if *bold { 19 } else { 14 };
         }
-        content.push_str("ET\n");
+        // Page footer
+        content.push_str(&format!(
+            "BT /F1 8 Tf 48 28 Td (Page {} of {}) Tj ET\n",
+            pidx + 1,
+            total_pages
+        ));
+
         let stream_bytes = content.into_bytes();
         let content_id = objects.len() + 1;
         let mut cobj = format!("<< /Length {} >>\nstream\n", stream_bytes.len()).into_bytes();
@@ -304,7 +422,7 @@ pub fn render_pdf(doc: &Document, title: &str, url: &str) -> Vec<u8> {
         let page_id = objects.len() + 1;
         page_ids.push(page_id);
         let pobj = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {content_id} 0 R >>"
         );
         objects.push(pobj.into_bytes());
     }
@@ -315,11 +433,7 @@ pub fn render_pdf(doc: &Document, title: &str, url: &str) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join(" ");
     objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
-    objects[1] = format!(
-        "<< /Type /Pages /Kids [{kids}] /Count {} >>",
-        page_ids.len()
-    )
-    .into_bytes();
+    objects[1] = format!("<< /Type /Pages /Kids [{kids}] /Count {total_pages} >>").into_bytes();
 
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![0usize];
@@ -403,14 +517,71 @@ fn direct_label_text(doc: &Document, id: NodeId) -> String {
             }
         }
     }
-    if s.chars().count() > 96 {
-        s = s.chars().take(96).collect();
+    if s.chars().count() > 256 {
+        s = s.chars().take(256).collect();
     }
     s
 }
 
 #[allow(clippy::too_many_arguments)]
+fn blend_rounded_rect(
+    fb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    radius: f32,
+    c: Color,
+) {
+    if radius <= 0.5 || c.a == 0 {
+        blend_rect(fb, w, h, x0, y0, x1, y1, c);
+        return;
+    }
+    let r = radius.min(((x1 - x0) as f32) * 0.5).min(((y1 - y0) as f32) * 0.5);
+    let r_sq = r * r;
+    let a = c.a as f32 / 255.0;
+    let inv = 1.0 - a;
+    for y in y0..y1.min(h) {
+        let row = y * w * 4;
+        for x in x0..x1.min(w) {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let inside = if fx < x0 as f32 + r && fy < y0 as f32 + r {
+                (fx - (x0 as f32 + r)).powi(2) + (fy - (y0 as f32 + r)).powi(2) <= r_sq
+            } else if fx > x1 as f32 - r && fy < y0 as f32 + r {
+                (fx - (x1 as f32 - r)).powi(2) + (fy - (y0 as f32 + r)).powi(2) <= r_sq
+            } else if fx < x0 as f32 + r && fy > y1 as f32 - r {
+                (fx - (x0 as f32 + r)).powi(2) + (fy - (y1 as f32 - r)).powi(2) <= r_sq
+            } else if fx > x1 as f32 - r && fy > y1 as f32 - r {
+                (fx - (x1 as f32 - r)).powi(2) + (fy - (y1 as f32 - r)).powi(2) <= r_sq
+            } else {
+                true
+            };
+            if !inside {
+                continue;
+            }
+            let idx = row + x * 4;
+            if c.a == 255 {
+                fb[idx] = c.r;
+                fb[idx + 1] = c.g;
+                fb[idx + 2] = c.b;
+            } else {
+                fb[idx] = (c.r as f32 * a + fb[idx] as f32 * inv) as u8;
+                fb[idx + 1] = (c.g as f32 * a + fb[idx + 1] as f32 * inv) as u8;
+                fb[idx + 2] = (c.b as f32 * a + fb[idx + 2] as f32 * inv) as u8;
+            }
+            fb[idx + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blend_rect(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, c: Color) {
+    if c.a == 0 {
+        return;
+    }
     let a = c.a as f32 / 255.0;
     let inv = 1.0 - a;
     for y in y0..y1.min(h) {
@@ -450,9 +621,17 @@ fn stroke_rect(fb: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usiz
 fn put_px(fb: &mut [u8], w: usize, h: usize, x: usize, y: usize, c: Color) {
     if x < w && y < h {
         let idx = (y * w + x) * 4;
-        fb[idx] = c.r;
-        fb[idx + 1] = c.g;
-        fb[idx + 2] = c.b;
+        if c.a == 255 {
+            fb[idx] = c.r;
+            fb[idx + 1] = c.g;
+            fb[idx + 2] = c.b;
+        } else {
+            let a = c.a as f32 / 255.0;
+            let inv = 1.0 - a;
+            fb[idx] = (c.r as f32 * a + fb[idx] as f32 * inv) as u8;
+            fb[idx + 1] = (c.g as f32 * a + fb[idx + 1] as f32 * inv) as u8;
+            fb[idx + 2] = (c.b as f32 * a + fb[idx + 2] as f32 * inv) as u8;
+        }
         fb[idx + 3] = 255;
     }
 }

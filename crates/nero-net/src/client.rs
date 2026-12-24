@@ -291,6 +291,28 @@ impl FetchResponse {
     }
 }
 
+/// Freshness-aware HTTP cache entry supporting `Cache-Control`, `ETag`, and `Last-Modified`.
+#[derive(Clone)]
+struct CacheEntry {
+    resp: Arc<FetchResponse>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    expires_at: Option<Instant>,
+    must_revalidate: bool,
+}
+
+impl CacheEntry {
+    fn is_fresh(&self) -> bool {
+        if self.must_revalidate {
+            return false;
+        }
+        match self.expires_at {
+            Some(exp) => Instant::now() < exp,
+            None => true,
+        }
+    }
+}
+
 /// Strictly byte-bounded LRU shared resource cache across all tabs in the fleet.
 pub struct SharedResourceCache {
     inner: Mutex<ResourceCacheInner>,
@@ -300,7 +322,7 @@ pub struct SharedResourceCache {
 
 #[derive(Default)]
 struct ResourceCacheInner {
-    map: HashMap<String, Arc<FetchResponse>>,
+    map: HashMap<String, CacheEntry>,
     order: VecDeque<String>,
     total_bytes: usize,
 }
@@ -325,6 +347,15 @@ impl SharedResourceCache {
     }
 
     pub fn get(&self, url: &str) -> Option<Arc<FetchResponse>> {
+        let entry = self.inner.lock().map.get(url)?.clone();
+        if entry.is_fresh() {
+            Some(entry.resp)
+        } else {
+            None
+        }
+    }
+
+    fn get_entry(&self, url: &str) -> Option<CacheEntry> {
         self.inner.lock().map.get(url).cloned()
     }
 
@@ -333,22 +364,40 @@ impl SharedResourceCache {
         if sz > 2 * 1024 * 1024 || sz > self.max_total_bytes / 2 {
             return;
         }
+        let cc = resp.header("cache-control").unwrap_or("").to_ascii_lowercase();
+        if cc.contains("no-store") {
+            return;
+        }
+        let must_revalidate = cc.contains("no-cache");
+        let expires_at = parse_max_age(&cc).map(|secs| Instant::now() + Duration::from_secs(secs));
+        let etag = resp.header("etag").map(|s| s.to_string());
+        let last_modified = resp.header("last-modified").map(|s| s.to_string());
+
         let mut g = self.inner.lock();
         if let Some(prev) = g.map.remove(&url) {
-            g.total_bytes = g.total_bytes.saturating_sub(prev.body.len());
+            g.total_bytes = g.total_bytes.saturating_sub(prev.resp.body.len());
         }
         while (g.total_bytes + sz > self.max_total_bytes || g.map.len() >= self.max_entries)
             && !g.order.is_empty()
         {
             if let Some(oldest) = g.order.pop_front() {
                 if let Some(evicted) = g.map.remove(&oldest) {
-                    g.total_bytes = g.total_bytes.saturating_sub(evicted.body.len());
+                    g.total_bytes = g.total_bytes.saturating_sub(evicted.resp.body.len());
                 }
             }
         }
         g.total_bytes += sz;
         g.order.push_back(url.clone());
-        g.map.insert(url, Arc::new(resp));
+        g.map.insert(
+            url,
+            CacheEntry {
+                resp: Arc::new(resp),
+                etag,
+                last_modified,
+                expires_at,
+                must_revalidate,
+            },
+        );
     }
 
     pub fn clear(&self) {
@@ -365,6 +414,18 @@ impl SharedResourceCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn parse_max_age(cc_lower: &str) -> Option<u64> {
+    for part in cc_lower.split(',') {
+        let p = part.trim();
+        if let Some(val) = p.strip_prefix("max-age=") {
+            if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -669,7 +730,7 @@ impl HttpClient {
 
         if current_req.url == "about:nero" {
             let html = format!(
-                "<!DOCTYPE html><html><head><title>Nero Browser</title></head><body><h1>Nero Browser v0.2</h1><p>High-density Rust browser engine with QuickJS-NG ES2023, HTTP/2, Brotli/Zstd, SSRF pinning, and streaming CDP v1.3. Profile: {}</p></body></html>",
+                "<!DOCTYPE html><html><head><title>Nero Browser</title></head><body><h1>Nero Browser v0.3</h1><p>High-density Rust browser engine with live QuickJS-NG ES2023+ sessions, ES Modules, Flexbox/Grid/Table layout, HTTP/2 + ETag/304 caching, SSRF pinning, persistent profiles, and streaming CDP v1.3. Profile: {}</p></body></html>",
                 profile.cdp_product_string()
             );
             return Ok(FetchResponse {
@@ -690,14 +751,21 @@ impl HttpClient {
         }
 
         let cache_on = current_req.use_cache && !self.cache_disabled.load(Ordering::Relaxed);
-        if cache_on && current_req.method.eq_ignore_ascii_case("GET") {
-            if let Some(cached) = self.cache.get(&current_req.url) {
-                let mut r = (*cached).clone();
-                r.from_cache = true;
-                r.timing_ms = started.elapsed().as_secs_f64() * 1000.0;
-                return Ok(r);
+        let stale_entry = if cache_on && current_req.method.eq_ignore_ascii_case("GET") {
+            if let Some(entry) = self.cache.get_entry(&current_req.url) {
+                if entry.is_fresh() {
+                    let mut r = (*entry.resp).clone();
+                    r.from_cache = true;
+                    r.timing_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(r);
+                }
+                Some(entry)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
         let policy = self.security_policy.read().clone();
         let max_hops = policy.max_redirects.max(1);
@@ -709,6 +777,17 @@ impl HttpClient {
         let mut body = current_req.body.clone();
         let mut req_headers = current_req.headers.clone();
         req_headers.extend(added_headers);
+        if let Some(stale) = &stale_entry {
+            if let Some(etag) = &stale.etag {
+                if !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-none-match")) {
+                    req_headers.push(("If-None-Match".into(), etag.clone()));
+                }
+            } else if let Some(lm) = &stale.last_modified {
+                if !req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-modified-since")) {
+                    req_headers.push(("If-Modified-Since".into(), lm.clone()));
+                }
+            }
+        }
 
         for _hop in 0..max_hops {
             let raw = tokio::time::timeout(
@@ -765,6 +844,26 @@ impl HttpClient {
                 }
             }
 
+            // Handle HTTP 304 Not Modified revalidation against stale cache entry
+            if raw.status == 304 {
+                if let Some(stale) = stale_entry {
+                    let mut resp = (*stale.resp).clone();
+                    resp.from_cache = true;
+                    resp.timing_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    for (k, v) in raw.headers {
+                        if let Some(ex) = resp.headers.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+                            ex.1 = v;
+                        } else {
+                            resp.headers.push((k, v));
+                        }
+                    }
+                    if cache_on {
+                        self.cache.put(current_req.url.clone(), resp.clone());
+                    }
+                    return Ok(resp);
+                }
+            }
+
             let resp = FetchResponse {
                 final_url: current_url.to_string(),
                 status: raw.status,
@@ -818,10 +917,11 @@ impl HttpClient {
         if rtype == ResourceType::Document {
             ordered.push(("Upgrade-Insecure-Requests".into(), "1".into()));
         }
+        let sec_fetch_site = compute_sec_fetch_site(url, req_headers, extra_headers);
         ordered.extend([
             ("User-Agent".into(), profile.user_agent.clone()),
             ("Accept".into(), rtype.accept_header().into()),
-            ("Sec-Fetch-Site".into(), "none".into()),
+            ("Sec-Fetch-Site".into(), sec_fetch_site.into()),
             (
                 "Sec-Fetch-Mode".into(),
                 if rtype == ResourceType::Document {
@@ -1533,4 +1633,115 @@ fn parse_data_url(full: &str, rest: &str) -> Result<FetchResponse> {
         protocol: "data".into(),
         remote_ip: None,
     })
+}
+
+fn compute_sec_fetch_site(
+    target: &Url,
+    req_headers: &[(String, String)],
+    extra_headers: &[(String, String)],
+) -> &'static str {
+    let referer = req_headers
+        .iter()
+        .chain(extra_headers.iter())
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.as_str());
+    let Some(ref_url) = referer.and_then(|r| Url::parse(r).ok()) else {
+        return "none";
+    };
+    if ref_url.origin() == target.origin() {
+        return "same-origin";
+    }
+    let r_host = ref_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let t_host = target.host_str().unwrap_or("").to_ascii_lowercase();
+    let site_of = |h: &str| -> String {
+        let parts: Vec<&str> = h.split('.').collect();
+        if parts.len() >= 2 {
+            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            h.to_string()
+        }
+    };
+    if !r_host.is_empty() && site_of(&r_host) == site_of(&t_host) {
+        "same-site"
+    } else {
+        "cross-site"
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn cache_respects_no_store_and_sec_fetch_site() {
+        let cache = SharedResourceCache::new(32);
+        let no_store = FetchResponse {
+            final_url: "https://a.example/s".into(),
+            status: 200,
+            headers: vec![("cache-control".into(), "no-store".into())],
+            content_type: "text/plain".into(),
+            body: Bytes::from_static(b"secret"),
+            timing_ms: 1.0,
+            from_cache: false,
+            protocol: "h2".into(),
+            remote_ip: None,
+        };
+        cache.put("https://a.example/s".into(), no_store);
+        assert!(cache.get("https://a.example/s").is_none());
+
+        let t = Url::parse("https://app.example.com/api").unwrap();
+        assert_eq!(compute_sec_fetch_site(&t, &[("Referer".into(), "https://app.example.com/page".into())], &[]), "same-origin");
+        assert_eq!(compute_sec_fetch_site(&t, &[("Referer".into(), "https://www.example.com/page".into())], &[]), "same-site");
+        assert_eq!(compute_sec_fetch_site(&t, &[("Referer".into(), "https://other.org/".into())], &[]), "cross-site");
+        assert_eq!(compute_sec_fetch_site(&t, &[], &[]), "none");
+    }
+
+    #[tokio::test]
+    async fn http_etag_304_revalidation_works() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Request 1: 200 with ETag + no-cache
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"v1\"\r\nCache-Control: no-cache\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            ).await.unwrap();
+            // Request 2: must send If-None-Match: "v1" -> respond 304 Not Modified
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n]);
+            assert!(req2.to_ascii_lowercase().contains("if-none-match: \"v1\""), "missing If-None-Match in:\n{req2}");
+            s2.write_all(
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\nConnection: close\r\n\r\n",
+            ).await.unwrap();
+        });
+
+        let client = HttpClient::new();
+        let pol = SecurityPolicy {
+            block_private_ips: false,
+            ..Default::default()
+        };
+        client.set_security_policy(pol);
+        let cookies = CookieJar::new();
+        let profile = BrowserProfile::default();
+        let mut req = FetchRequest::get(format!("http://{addr}/item"));
+        req.use_cache = true;
+
+        let r1 = client.fetch(&req, &profile, &cookies, &[]).await.unwrap();
+        assert_eq!(r1.status, 200);
+        assert!(!r1.from_cache);
+        assert_eq!(r1.text(), "hello");
+
+        let r2 = client.fetch(&req, &profile, &cookies, &[]).await.unwrap();
+        assert_eq!(r2.status, 200);
+        assert!(r2.from_cache);
+        assert_eq!(r2.text(), "hello");
+
+        srv.await.unwrap();
+    }
 }

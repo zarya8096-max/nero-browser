@@ -161,9 +161,16 @@ async fn execute_method(
             Ok(json!({
                 "protocolVersion": "1.3",
                 "product": prof.cdp_product_string(),
-                "revision": "@nero-browser-0.1.0",
+                "revision": "@nero-browser-0.3.0",
                 "userAgent": prof.user_agent,
                 "jsVersion": "QuickJS-NG-ES2023"
+            }))
+        }
+        "Browser.getWindowForTarget" => {
+            let vp = fleet.config.read().default_profile.viewport;
+            Ok(json!({
+                "windowId": 1,
+                "bounds": { "left": 0, "top": 0, "width": vp.width, "height": vp.height, "windowState": "normal" }
             }))
         }
         "Browser.close" => {
@@ -183,10 +190,38 @@ async fn execute_method(
             Ok(json!({}))
         }
         "Target.setAutoAttach" => {
-            sessions.lock().target_auto_attach = params
+            let auto = params
                 .get("autoAttach")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let flatten = params
+                .get("flatten")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            sessions.lock().target_auto_attach = auto;
+            if auto {
+                let existing = fleet.list_tabs();
+                for t in existing {
+                    let sid = sessions.lock().attach(t.id.clone());
+                    events.push(CdpEvent {
+                        method: "Target.attachedToTarget".into(),
+                        params: json!({
+                            "sessionId": sid,
+                            "targetInfo": {
+                                "targetId": t.id,
+                                "type": "page",
+                                "title": t.title,
+                                "url": t.url,
+                                "attached": true,
+                                "canAccessOpener": false,
+                                "browserContextId": t.context_id
+                            },
+                            "waitingForDebugger": false
+                        }),
+                        session_id: if flatten { None } else { session_id.clone() },
+                    });
+                }
+            }
             Ok(json!({}))
         }
         "Target.getTargetInfo" => {
@@ -543,6 +578,24 @@ async fn execute_method(
                 }
             }))
         }
+        "DOM.getContentQuads" => {
+            let tid = require_tab()?;
+            let nid = extract_node_id(params);
+            let bm = fleet.get_box_model(tid, nid)?;
+            Ok(json!({ "quads": [bm.content.to_cdp_quad()] }))
+        }
+        "DOM.scrollIntoViewIfNeeded" => Ok(json!({})),
+        "DOM.resolveNode" => {
+            let nid = extract_node_id(params);
+            Ok(json!({
+                "object": {
+                    "type": "object",
+                    "subtype": "node",
+                    "objectId": format!("node-{}", nid.0),
+                    "description": format!("Element#{}", nid.0)
+                }
+            }))
+        }
         "DOM.focus" => {
             let tid = require_tab()?;
             let nid = extract_node_id(params);
@@ -606,6 +659,16 @@ async fn execute_method(
             Ok(json!({}))
         }
         "Runtime.runIfWaitingForDebugger" => Ok(json!({})),
+        "Runtime.releaseObject" | "Runtime.removeBinding" => Ok(json!({})),
+        "Runtime.addBinding" => {
+            let tid = require_tab()?;
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !name.is_empty() {
+                fleet.add_binding(tid, name)?;
+            }
+            Ok(json!({}))
+        }
+        "Runtime.getProperties" => Ok(json!({ "result": [] })),
         "Runtime.evaluate" => {
             let tid = require_tab()?;
             let expr = params
@@ -959,6 +1022,65 @@ async fn execute_method(
                 .collect();
             Ok(json!({ "computedStyle": arr }))
         }
+        "CSS.getMatchedStylesForNode" => {
+            let tid = require_tab()?;
+            let nid = extract_node_id(params);
+            let rules = fleet.get_matched_styles(tid, nid)?;
+            let matched: Vec<Value> = rules
+                .into_iter()
+                .map(|(sel, decls)| {
+                    let css_props: Vec<Value> = decls
+                        .into_iter()
+                        .map(|(name, value, important)| json!({ "name": name, "value": value, "important": important }))
+                        .collect();
+                    json!({
+                        "rule": {
+                            "selectorList": { "text": sel },
+                            "style": { "cssProperties": css_props }
+                        }
+                    })
+                })
+                .collect();
+            Ok(json!({ "matchedCSSRules": matched }))
+        }
+        "CSS.getInlineStylesForNode" => Ok(json!({ "inlineStyle": { "cssProperties": [] } })),
+        "Emulation.setEmulatedMedia" => {
+            let tid = require_tab()?;
+            let media = params.get("media").and_then(|v| v.as_str());
+            let features: Vec<(String, String)> = params
+                .get("features")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| {
+                            Some((
+                                f.get("name")?.as_str()?.to_string(),
+                                f.get("value")?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            fleet.set_emulated_media(tid, media, &features)?;
+            Ok(json!({}))
+        }
+        "Page.getResourceTree" => {
+            let tid = require_tab()?;
+            let info = fleet.tab_info(tid)?;
+            Ok(json!({
+                "frameTree": {
+                    "frame": {
+                        "id": tid,
+                        "url": info.url,
+                        "securityOrigin": nero_fleet::tab::origin_of(&info.url),
+                        "mimeType": "text/html"
+                    },
+                    "resources": []
+                }
+            }))
+        }
+        "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 2 })),
+        "Log.enable" | "Log.disable" | "Security.enable" | "Security.disable" => Ok(json!({})),
         "Emulation.setDeviceMetricsOverride" => {
             let tid = require_tab()?;
             let w = params.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
@@ -992,6 +1114,10 @@ async fn execute_method(
 
         // ==================== Nero Custom Agent Super-Domain ====================
         "Nero.getMemoryReport" => Ok(serde_json::to_value(fleet.memory_report()).unwrap()),
+        "Nero.saveProfile" => {
+            fleet.save_profile()?;
+            Ok(json!({ "saved": true }))
+        }
         "Nero.bulkCreateTabs" => {
             let specs: Vec<BulkTabInput> = params
                 .get("tabs")

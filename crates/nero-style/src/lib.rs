@@ -3,8 +3,9 @@ pub mod css;
 pub mod selector;
 
 pub use cascade::{
-    Color, ComputedStyle, Display, Edges, Position, SharedStylesheetCache, StyleEngine,
-    StyleTree, Visibility,
+    AlignItems, Color, ComputedStyle, Display, Edges, FlexDirection, FlexWrap, GridTrack,
+    JustifyContent, MatchedRule, Position, SharedStylesheetCache, StyleEngine, StyleTree,
+    TextAlign, Visibility, WhiteSpace,
 };
 pub use css::{Declaration, MediaCondition, StyleRule, Stylesheet};
 pub use selector::{

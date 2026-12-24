@@ -7,6 +7,10 @@ pub struct Viewport {
     pub device_scale_factor: f32,
     pub is_mobile: bool,
     pub has_touch: bool,
+    #[serde(default)]
+    pub prefers_dark: bool,
+    #[serde(default)]
+    pub print_media: bool,
 }
 
 impl Default for Viewport {
@@ -17,6 +21,8 @@ impl Default for Viewport {
             device_scale_factor: 1.0,
             is_mobile: false,
             has_touch: false,
+            prefers_dark: false,
+            print_media: false,
         }
     }
 }
@@ -90,6 +96,8 @@ impl BrowserProfile {
                     device_scale_factor: 2.0,
                     is_mobile: false,
                     has_touch: false,
+                    prefers_dark: false,
+                    print_media: false,
                 },
                 chrome_version: "134.0.6998.88".into(),
             },
@@ -111,6 +119,8 @@ impl BrowserProfile {
                     device_scale_factor: 1.0,
                     is_mobile: false,
                     has_touch: false,
+                    prefers_dark: false,
+                    print_media: false,
                 },
                 chrome_version: "134.0.6998.88".into(),
             },
@@ -132,6 +142,8 @@ impl BrowserProfile {
                     device_scale_factor: 2.625,
                     is_mobile: true,
                     has_touch: true,
+                    prefers_dark: false,
+                    print_media: false,
                 },
                 chrome_version: "134.0.6998.88".into(),
             },

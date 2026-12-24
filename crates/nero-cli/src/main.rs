@@ -47,6 +47,10 @@ enum Commands {
         js_memory_mb: usize,
         #[arg(long, default_value_t = 5000)]
         js_timeout_ms: u64,
+        #[arg(long, default_value_t = 16)]
+        max_live_js: usize,
+        #[arg(long)]
+        profile_dir: Option<std::path::PathBuf>,
         #[arg(long)]
         auth_token: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -140,6 +144,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_external_resources,
             js_memory_mb,
             js_timeout_ms,
+            max_live_js,
+            profile_dir,
             auth_token,
             cors_allow_all,
         } => {
@@ -158,6 +164,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 default_profile: parse_device(&device),
                 run_inline_scripts: true,
                 load_external_resources: !no_external_resources,
+                max_live_js_sessions: max_live_js,
+                profile_dir: profile_dir.clone(),
                 proxy_url: proxy.clone(),
                 chromium_bridge_ws: chromium_bridge.clone(),
                 ..FleetConfig::default()
@@ -169,26 +177,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let addr = format!("{host}:{port}");
             let app = server::build_app_with_options(
-                fleet,
+                std::sync::Arc::clone(&fleet),
                 addr.clone(),
                 auth_token.clone(),
                 cors_allow_all,
             );
             let listener = TcpListener::bind(&addr).await?;
 
-            tracing::info!("Nero Browser v0.2 listening on http://{addr}");
+            tracing::info!("Nero Browser v0.3 listening on http://{addr}");
             tracing::info!("  Dashboard : http://{addr}/");
             tracing::info!("  CDP v1.3  : ws://{addr}/devtools/browser  (HTTP: http://{addr}/json/version)");
             tracing::info!("  REST API  : http://{addr}/v1/tabs");
             tracing::info!("  HTTP MCP  : http://{addr}/mcp");
-            tracing::info!("  Engine    : QuickJS-NG ES2023+ | HTTP/2 + H1 Keep-Alive | Brotli/Zstd");
+            tracing::info!("  Engine    : Live QuickJS-NG ES2023+ & ESM | Flex/Grid/Table | HTTP/2 + ETag/304");
             tracing::info!("  Security  : block_private_ips={block_private_ips} | auth={}", auth_token.is_some());
-            tracing::info!("  RAM Limit : {max_memory_mb} MB (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, Frozen=LZ4)");
+            tracing::info!("  RAM Limit : {max_memory_mb} MB (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, LiveJS<={max_live_js})");
+            if let Some(ref pd) = profile_dir {
+                tracing::info!("  Profile   : {}", pd.display());
+            }
             if let Some(ws) = chromium_bridge {
                 tracing::info!("  Blink Escalation Bridge: {ws}");
             }
 
-            axum::serve(listener, app).await?;
+            let save_on_exit = std::sync::Arc::clone(&fleet);
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            if profile_dir.is_some() {
+                let _ = save_on_exit.save_profile();
+            }
         }
         Commands::Mcp {
             max_memory_mb,
