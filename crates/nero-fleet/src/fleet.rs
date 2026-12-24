@@ -2366,11 +2366,10 @@ impl BrowserFleet {
         let Ok(ctx) = self.get_context("default") else {
             return (0, 0, 0);
         };
-        (
-            ctx.origin_storage.read().len(),
-            ctx.origin_idb.read().len(),
-            ctx.origin_caches.read().len(),
-        )
+        let ls = ctx.origin_storage.read().len();
+        let idb = ctx.origin_idb.read().len();
+        let caches = ctx.origin_caches.read().len();
+        (ls, idb, caches)
     }
 
     /// Polls live DOM (pumping timers/microtasks when a `LiveJsSession` is attached) until
