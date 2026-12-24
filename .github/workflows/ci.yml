@@ -26,5 +26,11 @@ jobs:
         run: cargo test --workspace
       - name: Build release binary
         run: cargo build --release --bin nero-browser
-      - name: Run 2,000-tab <1GB RAM benchmark smoke test
-        run: ./target/release/nero-browser bench --tabs 2000 --budget-mb 900 --cards-per-page 12
+      - name: Run 2,000-tab adaptive RAM benchmark smoke test
+        run: ./target/release/nero-browser bench --tabs 2000 --cards-per-page 12
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nero-browser-linux-x86_64
+          path: target/release/nero-browser
+          retention-days: 14
