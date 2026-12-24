@@ -443,6 +443,43 @@ async fn call_tool(
                 _ => Ok(text_block(serde_json::to_string_pretty(&fleet.list_network_rules()).unwrap())),
             }
         }
+        "browser_wait" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let matched = fleet
+                .wait_for(
+                    tab_id,
+                    s("selector"),
+                    s("text"),
+                    s("url_contains"),
+                    args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000),
+                    args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(100),
+                )
+                .await?;
+            Ok(text_block(json!({ "matched": matched }).to_string()))
+        }
+        "browser_frames" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let frames = fleet.child_frame_docs(tab_id)?;
+            Ok(text_block(serde_json::to_string_pretty(&json!({ "frames": frames })).unwrap()))
+        }
+        "browser_pdf" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let pdf = fleet.print_to_pdf(tab_id)?;
+            Ok(text_block(json!({
+                "bytes": pdf.len(),
+                "content_type": "application/pdf",
+                "valid_pdf": pdf.starts_with(b"%PDF-")
+            }).to_string()))
+        }
+        "browser_save_profile" => {
+            fleet.save_profile()?;
+            Ok(text_block(json!({ "saved": true }).to_string()))
+        }
+        "browser_console" => {
+            let tab_id = s("tab_id").unwrap_or("");
+            let entries = fleet.console_log(tab_id)?;
+            Ok(text_block(serde_json::to_string_pretty(&json!({ "entries": entries })).unwrap()))
+        }
         other => Err(nero_core::NeroError::Cdp {
             code: -32601,
             message: format!("unknown MCP tool: {other}"),
@@ -726,6 +763,54 @@ fn tool_definitions() -> Value {
                     "body": { "type": "string" }
                 },
                 "required": ["action"]
+            }
+        },
+        {
+            "name": "browser_wait",
+            "description": "Poll a tab (pumping live JS timers/microtasks) until a CSS selector, text substring, or URL substring appears, or timeout expires.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "url_contains": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "default": 5000 },
+                    "poll_ms": { "type": "integer", "default": 100 }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_frames",
+            "description": "List real loaded child <iframe> documents (URL, origin, title, HTML) for a tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_pdf",
+            "description": "Generate a pure-Rust PDF 1.4 snapshot of a tab and verify its size/validity.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_save_profile",
+            "description": "Atomically persist cookies, origin-scoped localStorage, IndexedDB, CacheStorage, and history to --profile-dir.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "browser_console",
+            "description": "Read captured JavaScript console logs and errors for a tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab_id": { "type": "string" } },
+                "required": ["tab_id"]
             }
         }
     ])

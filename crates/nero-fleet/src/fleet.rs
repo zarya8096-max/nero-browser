@@ -2354,6 +2354,100 @@ impl BrowserFleet {
         Ok(self.get_tab(tab_id)?.lock().child_frame_docs.clone())
     }
 
+    pub fn live_js_session_count(&self) -> usize {
+        self.tabs
+            .read()
+            .values()
+            .filter(|t| t.lock().live_js.is_some())
+            .count()
+    }
+
+    pub fn storage_origin_counts(&self) -> (usize, usize, usize) {
+        let Ok(ctx) = self.get_context("default") else {
+            return (0, 0, 0);
+        };
+        (
+            ctx.origin_storage.read().len(),
+            ctx.origin_idb.read().len(),
+            ctx.origin_caches.read().len(),
+        )
+    }
+
+    /// Polls live DOM (pumping timers/microtasks when a `LiveJsSession` is attached) until
+    /// `selector`, `text`, and/or `url_contains` match or `timeout_ms` elapses.
+    pub async fn wait_for(
+        &self,
+        tab_id: &str,
+        selector: Option<&str>,
+        text: Option<&str>,
+        url_contains: Option<&str>,
+        timeout_ms: u64,
+        poll_ms: u64,
+    ) -> Result<bool> {
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.clamp(50, 30_000));
+        let interval = std::time::Duration::from_millis(poll_ms.clamp(25, 1_000));
+        let tab_arc = self.get_tab(tab_id)?;
+        let ctx_id = tab_arc.lock().context_id.clone();
+        let ctx = self.get_context(&ctx_id)?;
+
+        loop {
+            let has_live = tab_arc.lock().live_js.is_some();
+            if has_live {
+                let lt = Arc::clone(&tab_arc);
+                if let Ok(Some(Ok((_, _, mut delta)))) = tokio::task::spawn_blocking(move || {
+                    lt.lock()
+                        .live_js
+                        .as_ref()
+                        .map(|s| s.evaluate("0".into(), true, 400, None, None))
+                })
+                .await
+                {
+                    let origin_after = origin_of(&delta.url);
+                    let ls_snap = delta.local_storage.clone();
+                    let idb_snap = delta.idb_data.take();
+                    let cache_snap = delta.cache_data.take();
+                    tab_arc.lock().apply_js_delta(delta, &ctx.cookies);
+                    if let Some(ls) = ls_snap {
+                        ctx.set_origin_storage(&origin_after, ls);
+                    }
+                    if let Some(idb) = idb_snap {
+                        ctx.set_origin_idb(&origin_after, idb);
+                    }
+                    if let Some(cs) = cache_snap {
+                        ctx.set_origin_caches(&origin_after, cs);
+                    }
+                }
+            }
+
+            let matched = {
+                let mut t = tab_arc.lock();
+                t.thaw_to_warm()?;
+                let url_ok = url_contains
+                    .map(|u| t.url.contains(u))
+                    .unwrap_or(true);
+                let doc = t.doc_ref()?;
+                let sel_ok = selector
+                    .map(|s| query_selector(doc, doc.root(), s).ok().flatten().is_some())
+                    .unwrap_or(true);
+                let text_ok = text
+                    .map(|needle| {
+                        let root = doc.body().unwrap_or_else(|| doc.root());
+                        doc.inner_text(root).contains(needle)
+                    })
+                    .unwrap_or(true);
+                url_ok && sel_ok && text_ok
+            };
+            if matched {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
     pub fn set_security_policy(&self, policy: SecurityPolicy) {
         self.config.write().security_policy = policy.clone();
         self.http.set_security_policy(policy);

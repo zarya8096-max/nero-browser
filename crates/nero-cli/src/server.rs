@@ -40,6 +40,7 @@ pub fn build_app_with_options(
     let api = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
+        .route("/healthz", get(health))
         .route("/metrics", get(prometheus_metrics))
         .route("/mcp", post(http_mcp))
         .route("/v1/memory", get(memory_report))
@@ -74,6 +75,8 @@ pub fn build_app_with_options(
         .route("/v1/tabs/:id/forward", post(go_forward_tab))
         .route("/v1/tabs/:id/screenshot", get(screenshot_tab))
         .route("/v1/tabs/:id/pdf", get(pdf_tab))
+        .route("/v1/tabs/:id/frames", get(frames_tab))
+        .route("/v1/tabs/:id/wait", post(wait_tab))
         .route("/v1/tabs/:id/freeze", post(freeze_tab))
         .route("/v1/tabs/:id/thaw", post(thaw_tab))
         .route("/v1/tabs/:id/escalate", post(escalate_tab))
@@ -104,7 +107,7 @@ pub fn build_app_with_options(
         router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let expected = Arc::clone(&token);
             async move {
-                if req.uri().path() == "/health" {
+                if matches!(req.uri().path(), "/health" | "/healthz") {
                     return next.run(req).await;
                 }
                 let bearer_ok = req
@@ -210,6 +213,54 @@ async fn pdf_tab(
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, "application/pdf")], pdf).into_response())
 }
 
+async fn frames_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let frames = st.fleet.child_frame_docs(&id).map_err(api_err)?;
+    Ok(Json(json!({ "frames": frames })))
+}
+
+#[derive(Deserialize)]
+struct WaitReq {
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    url_contains: Option<String>,
+    #[serde(default = "default_wait_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "default_wait_poll")]
+    poll_ms: u64,
+}
+fn default_wait_timeout() -> u64 {
+    5000
+}
+fn default_wait_poll() -> u64 {
+    100
+}
+
+async fn wait_tab(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<WaitReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let matched = st
+        .fleet
+        .wait_for(
+            &id,
+            req.selector.as_deref(),
+            req.text.as_deref(),
+            req.url_contains.as_deref(),
+            req.timeout_ms,
+            req.poll_ms,
+        )
+        .await
+        .map_err(api_err)?;
+    Ok(Json(json!({ "matched": matched })))
+}
+
 async fn network_response_body(
     State(st): State<AppState>,
     Path((id, req_id)): Path<(String, String)>,
@@ -250,6 +301,9 @@ async fn memory_report(State(st): State<AppState>) -> Json<Value> {
 
 async fn prometheus_metrics(State(st): State<AppState>) -> Response {
     let r = st.fleet.memory_report();
+    let live_js = st.fleet.live_js_session_count();
+    let ws_active = st.fleet.ws_hub.active_count();
+    let (ls_origins, idb_origins, cache_origins) = st.fleet.storage_origin_counts();
     let body = format!(
         "# TYPE nero_process_rss_bytes gauge\n\
          nero_process_rss_bytes {}\n\
@@ -262,6 +316,14 @@ async fn prometheus_metrics(State(st): State<AppState>) -> Response {
          nero_tabs_by_tier{{tier=\"warm\"}} {}\n\
          nero_tabs_by_tier{{tier=\"frozen\"}} {}\n\
          nero_tabs_by_tier{{tier=\"escalated\"}} {}\n\
+         # TYPE nero_live_js_sessions gauge\n\
+         nero_live_js_sessions {}\n\
+         # TYPE nero_ws_connections gauge\n\
+         nero_ws_connections {}\n\
+         # TYPE nero_storage_origins gauge\n\
+         nero_storage_origins{{kind=\"local\"}} {}\n\
+         nero_storage_origins{{kind=\"indexed_db\"}} {}\n\
+         nero_storage_origins{{kind=\"cache\"}} {}\n\
          # TYPE nero_avg_bytes_per_tab gauge\n\
          nero_avg_bytes_per_tab {}\n\
          # TYPE nero_interner_bytes_saved_total counter\n\
@@ -273,6 +335,11 @@ async fn prometheus_metrics(State(st): State<AppState>) -> Response {
         r.warm_tabs,
         r.frozen_tabs,
         r.escalated_tabs,
+        live_js,
+        ws_active,
+        ls_origins,
+        idb_origins,
+        cache_origins,
         r.avg_bytes_per_tab,
         r.interner.estimated_bytes_saved
     );

@@ -6,9 +6,9 @@
 Open **thousands of concurrent tabs strictly under 1 GB RAM** — while keeping **Chromium-grade DOM, CSS layout, Accessibility Tree, JavaScript, Chrome DevTools Protocol (CDP v1.3), and native MCP**.
 
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-v0.5.0-purple.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-v1.0.0-purple.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/CDP-v1.3%20%2B%20MCP-blue.svg)](docs/CDP_COMPATIBILITY.md)
-[![Tests](https://img.shields.io/badge/tests-59%20passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-68%2B%20passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -32,7 +32,8 @@ AI agents and bots don't need 4K video compositors — they need **Chromium's in
 - **Ultra-Fast Readability Article Reader (`nero-ax::reader`)**: strips nav/ads/sidebars/edit-chrome directly from the flat Arena DOM in microseconds (extracting clean multi-section Markdown, reading time, LLM token count, quotes, code blocks, author & inline images) + parallel multi-URL batch reader (`POST /v1/articles/read`) with zero retained DOM bloat
 - **Zero-Decode Multimodal Image Viewer & Search (`nero-net::images`)**: discovers all `<img>`, `<picture>`, `srcset`, `<figure>`, and `og:image` entries with **0 pixel RAM** and ranks real content images ahead of UI icons/wordmarks, parses PNG/JPEG/GIF/WebP/BMP/SVG dimensions straight from raw headers, searches images via Wikimedia Commons (strict `image/*` MIME & relevance ranking), NASA Open Images (`provider=nasa`), Openverse, or across all open/frozen fleet tabs (`provider=fleet`), serves native MCP `{ "type": "image" }` multimodal blocks for Vision LLMs, and enforces a strict **64 MiB bounded global LRU image cache**
 - **Passive Access-Gate Detection & Human Handoff (`nero-ax::gate`)**: detects CAPTCHA/human-verification gates (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) and halts cleanly with `human_handoff_required: true` instead of attempting automated bypass
-- **Native Model Context Protocol (MCP)**: **24 agent tools** (including multimodal vision, `browser_search`, `browser_batch_act`, `browser_history`, `browser_network_rules`) over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
+- **Native Model Context Protocol (MCP)**: **29 agent tools** (including multimodal vision, `browser_wait`, `browser_frames`, `browser_pdf`, `browser_save_profile`, `browser_console`, `browser_search`, `browser_batch_act`, `browser_history`, `browser_network_rules`) over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
+- **Production-Ready Bot Fleet (`v1.0.0`)**: smart `wait_for` polling (`POST /v1/tabs/:id/wait`, CDP `Nero.waitFor`), idempotent `GET`/`HEAD` retry with `Retry-After` on `429|502|503|504`, `GET /health` & `/healthz`, expanded Prometheus `/metrics`, `GET /v1/tabs/:id/frames`, multi-stage [Dockerfile](Dockerfile), and [docs/PRODUCTION.md](docs/PRODUCTION.md)
 - **Optional Tier-4 Hybrid Chromium Escalation Bridge (`--chromium-bridge`)**: run 99.5% of tabs at ~10 KB each in Nero, and seamlessly escalate rare WebGL/heavy-SPA tabs to a pooled real Chromium worker with cookie & DOM sync!
 
 ---
@@ -190,7 +191,9 @@ nero-browser serve --port 9222 --max-memory-mb 0 \
 | `GET /v1/tabs/:id/screenshot?format=png\|svg` | Render lightweight wireframe screenshot with `@ref` overlays |
 | `POST /v1/tabs/:id/freeze` / `thaw` | Manual LZ4 freeze/thaw |
 | `POST /v1/tabs/:id/escalate` | Escalate tab through Hybrid Chromium Bridge |
-| `POST /v1/profile/save` | Atomically persist cookies, origin-scoped `localStorage`, and history to `--profile-dir` |
+| `POST /v1/tabs/:id/wait` | Poll DOM + live JS timers until `selector`, `text`, or `url_contains` matches |
+| `GET /v1/tabs/:id/frames` | List real fetched child `<iframe>` documents (`src` + `srcdoc`) |
+| `POST /v1/profile/save` | Atomically persist cookies, `localStorage`, `IndexedDB`, `CacheStorage`, and history to `--profile-dir` |
 | `GET /v1/memory` | Live OS RSS, budget utilization, tier split, interner savings |
 
 ---
@@ -208,7 +211,7 @@ nero-browser serve --port 9222 --max-memory-mb 0 \
 | `nero-net` | Async TLS 1.3 + HTTP/2 (`h2`), gzip/deflate/br/zstd, RFC 9111 caching (`ETag`/`304`), RFC 6265bis cookies, `ProfileStore`, SSRF policy |
 | `nero-fleet` | 3-Tier Hot/Warm/Frozen tab fleet, origin-scoped `localStorage`, bounded `LiveJsSession` LRU, RAM budget enforcer, Chromium bridge |
 | `nero-cdp` | Chrome DevTools Protocol v1.3 HTTP + WebSocket server (**17 domains**, Playwright/Puppeteer parity) |
-| `nero-mcp` | Native Model Context Protocol server (`stdio` + HTTP JSON-RPC 2.0, **24 agent tools**) |
+| `nero-mcp` | Native Model Context Protocol server (`stdio` + HTTP JSON-RPC 2.0, **29 agent tools**) |
 | `nero-cli` | `nero-browser` binary (`serve`, `mcp`, `bench`, `fetch`, `eval`, `read`, `images`, `img-search`, `search`) + embedded live dashboard |
 
 > **Scope note:** Nero Browser is a headless Rust engine built for agents, automation, and extreme concurrency. It intentionally does not yet include Skia/FreeType/HarfBuzz WebFont/RTL shaping, WebGL/WebGPU, WebRTC, Service Workers, IndexedDB, HTML5 video decoding, or automated CAPTCHA bypassing (use `--chromium-bridge` for rare GPU/WebGL pages).

@@ -7,9 +7,9 @@
 **هزاران تب همزمان، با مصرف رم زیر ۱ گیگابایت — همراه با کیفیت، ساختار و پروتکل‌های کرومیوم.**
 
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-v0.5.0-purple.svg)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-v1.0.0-purple.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/CDP-v1.3%20%2B%20MCP-blue.svg)](docs/CDP_COMPATIBILITY.md)
-[![Tests](https://img.shields.io/badge/tests-59%20passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-68%2B%20passing-brightgreen.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -23,7 +23,7 @@
 - ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `61.50 MB` رم واقعی (`5.78 KB` دلتای RSS به ازای هر تب!)** با سرعت **`6,330–6,503` تب/ثانیه** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا در `151.79 MB` رم!**
 - ✅ **بودجه نرم و تطبیقی رم (`--max-memory-mb 0` = ۲۵٪ رم سیستم بین ۱ تا ۴ گیگابایت)** به‌همراه `LiveJS <= 48`، هیپ JS تا `128 MB`، سقف `96` fetch و کَش‌های محدود `64 MB` برای HTTP و تصاویر — کم‌مصرف به‌واسطه معماری، بدون خفه‌کردن سایت‌های مدرن!
 - ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (شامل `Target.setAutoAttach` flatten، `Emulation.setEmulatedMedia`، `Runtime.addBinding`، `DOM.getContentQuads`، `CSS.getMatchedStylesForNode`، `Page.getResourceTree` و `Nero.saveProfile`) + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
-- ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۴ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision، جست‌وجوی وب و ماکروهای چندمرحله‌ای!)
+- ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با **۲۹ ابزار** (شامل مشاهده عکس، `browser_wait`، `browser_frames`، `browser_pdf`، `browser_save_profile`، `browser_console`، جست‌وجوی وب و ماکروهای چندمرحله‌ای!) + [Dockerfile](Dockerfile) و راهنمای دیپلوی [docs/PRODUCTION.md](docs/PRODUCTION.md)
 - ✅ **مقاله‌خوان فوق‌سریع + جست‌وجوی وب و تصاویر با دقت بالا** (`wikipedia` فارسی/جهانی، `hn`، `arxiv`، `wikimedia`، `nasa`، و جست‌وجوی داخلی ناوگان تب‌ها)
 
 ---
@@ -149,7 +149,7 @@ nero-browser eval https://example.com "document.title"
 | `nero-net` | کلاینت async TLS 1.3 + HTTP/2، کش RFC 9111 (`ETag`/`304`)، کوکی RFC 6265bis، `ProfileStore` و کَش ۶۴MB تصاویر |
 | `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، `localStorage` مشترک روی Origin، LRU `LiveJsSession` و پل Chromium |
 | `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (سازگار با Playwright/Puppeteer) |
-| `nero-mcp` | سرور بومی Model Context Protocol با ۲۴ ابزار و پشتیبانی Vision |
+| `nero-mcp` | سرور بومی Model Context Protocol با **۲۹ ابزار** و پشتیبانی Vision |
 | `nero-cli` | باینری `nero-browser`، REST API، داشبورد زنده و بنچمارکر |
 
 > **محدودیت‌های آگاهانه:** Nero Browser یک موتور Headless در Rust برای اتوماسیون و مقیاس هزاران تب است و در حال حاضر شامل رندر فونت وب/RTL با Skia/HarfBuzz، WebGL/WebGPU، WebRTC، Service Worker، IndexedDB، پخش ویدئوی HTML5 یا دور زدن کپچا نیست (برای صفحات نادر GPU/WebGL از `--chromium-bridge` استفاده کنید).

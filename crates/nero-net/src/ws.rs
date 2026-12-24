@@ -247,6 +247,10 @@ impl WsHub {
         out
     }
 
+    pub fn active_count(&self) -> usize {
+        self.conns.lock().len()
+    }
+
     pub fn close(&self, conn_id: u64) {
         if let Some(mut conn) = self.conns.lock().remove(&conn_id) {
             if let Some(tx) = conn.tx.take() {

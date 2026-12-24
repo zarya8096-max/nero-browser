@@ -187,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let listener = TcpListener::bind(&addr).await?;
 
-            tracing::info!("Nero Browser v0.5 listening on http://{addr}");
+            tracing::info!("Nero Browser v1.0.0 listening on http://{addr}");
             tracing::info!("  Dashboard : http://{addr}/");
             tracing::info!("  CDP v1.3  : ws://{addr}/devtools/browser  (HTTP: http://{addr}/json/version)");
             tracing::info!("  REST API  : http://{addr}/v1/tabs");

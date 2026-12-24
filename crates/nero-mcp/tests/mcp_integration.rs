@@ -109,7 +109,7 @@ async fn mcp_agent_tool_flow() {
             .as_array()
             .unwrap()
             .len(),
-        24
+        29
     );
 
     let search_resp = handle_mcp_request(

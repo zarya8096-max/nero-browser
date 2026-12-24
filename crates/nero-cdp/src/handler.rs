@@ -161,7 +161,7 @@ async fn execute_method(
             Ok(json!({
                 "protocolVersion": "1.3",
                 "product": prof.cdp_product_string(),
-                "revision": "@nero-browser-0.5.0",
+                "revision": "@nero-browser-1.0.0",
                 "userAgent": prof.user_agent,
                 "jsVersion": "QuickJS-NG-ES2023"
             }))
@@ -1415,6 +1415,25 @@ async fn execute_method(
                 .map(|s| s.to_string());
             fleet.set_proxy(url)?;
             Ok(json!({ "ok": true }))
+        }
+        "Nero.getFrames" => {
+            let tid = require_tab()?;
+            let frames = fleet.child_frame_docs(tid)?;
+            Ok(json!({ "frames": frames }))
+        }
+        "Nero.waitFor" => {
+            let tid = require_tab()?;
+            let matched = fleet
+                .wait_for(
+                    tid,
+                    params.get("selector").and_then(|v| v.as_str()),
+                    params.get("text").and_then(|v| v.as_str()),
+                    params.get("urlContains").and_then(|v| v.as_str()),
+                    params.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(5000),
+                    params.get("pollMs").and_then(|v| v.as_u64()).unwrap_or(100),
+                )
+                .await?;
+            Ok(json!({ "matched": matched }))
         }
 
         // Gracefully no-op ancillary DevTools init domains

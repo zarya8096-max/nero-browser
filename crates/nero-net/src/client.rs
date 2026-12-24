@@ -790,24 +790,44 @@ impl HttpClient {
         }
 
         for _hop in 0..max_hops {
-            let raw = tokio::time::timeout(
-                current_req.timeout,
-                self.send_single(
-                    &current_url,
-                    &method,
-                    &req_headers,
-                    extra_headers,
-                    body.as_deref(),
-                    profile,
-                    cookies,
-                    current_req.resource_type,
-                    &policy,
-                    max_body,
+            let can_retry = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+            let mut attempt = 0u8;
+            let raw = loop {
+                let res = tokio::time::timeout(
                     current_req.timeout,
-                ),
-            )
-            .await
-            .map_err(|_| NeroError::Network(format!("request timed out: {current_url}")))??;
+                    self.send_single(
+                        &current_url,
+                        &method,
+                        &req_headers,
+                        extra_headers,
+                        body.as_deref(),
+                        profile,
+                        cookies,
+                        current_req.resource_type,
+                        &policy,
+                        max_body,
+                        current_req.timeout,
+                    ),
+                )
+                .await
+                .map_err(|_| NeroError::Network(format!("request timed out: {current_url}")))??;
+                if can_retry
+                    && attempt < 2
+                    && matches!(res.status, 429 | 502 | 503 | 504)
+                {
+                    let wait_ms = res
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                        .map(|secs| (secs * 1000).min(2000))
+                        .unwrap_or_else(|| 120 * (attempt as u64 + 1));
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                break res;
+            };
 
             // Store Set-Cookie headers
             for (k, v) in &raw.headers {
