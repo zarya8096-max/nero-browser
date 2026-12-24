@@ -1100,6 +1100,11 @@ fn intrinsic_size(doc: &Document, id: NodeId, st: &ComputedStyle) -> (Option<f32
             let h = doc.get_attr(id, sym::HEIGHT).and_then(|s| s.parse::<f32>().ok()).unwrap_or(80.0);
             (Some(w), Some(h))
         }
+        sym::IFRAME => {
+            let w = doc.get_attr(id, sym::WIDTH).and_then(|s| s.parse::<f32>().ok()).unwrap_or(300.0);
+            let h = doc.get_attr(id, sym::HEIGHT).and_then(|s| s.parse::<f32>().ok()).unwrap_or(150.0);
+            (Some(w), Some(h))
+        }
         sym::HR => (None, Some(2.0)),
         sym::BR => (Some(0.0), Some(st.line_height)),
         _ => (None, None),
