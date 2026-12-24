@@ -161,7 +161,7 @@ async fn execute_method(
             Ok(json!({
                 "protocolVersion": "1.3",
                 "product": prof.cdp_product_string(),
-                "revision": "@nero-browser-0.3.0",
+                "revision": "@nero-browser-0.4.0",
                 "userAgent": prof.user_agent,
                 "jsVersion": "QuickJS-NG-ES2023"
             }))
@@ -309,6 +309,19 @@ async fn execute_method(
                 session_id: None,
             });
             Ok(json!({ "sessionId": sid }))
+        }
+        "Target.detachFromTarget" => {
+            if let Some(sid) = params.get("sessionId").and_then(|v| v.as_str()) {
+                sessions.lock().sessions.remove(sid);
+            }
+            Ok(json!({}))
+        }
+        "Target.activateTarget" => {
+            let tid = params.get("targetId").and_then(|v| v.as_str()).unwrap_or("");
+            if !tid.is_empty() {
+                let _ = fleet.tab_info(tid)?;
+            }
+            Ok(json!({}))
         }
         "Target.createBrowserContext" => {
             let ctx_id = fleet.create_context(None);
@@ -510,6 +523,24 @@ async fn execute_method(
             let root = fleet.describe_dom_tree(tid, depth)?;
             Ok(json!({ "root": root }))
         }
+        "DOM.getFlattenedDocument" => {
+            let tid = require_tab()?;
+            let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+            let root = fleet.describe_dom_tree(tid, depth)?;
+            let mut flat = Vec::new();
+            fn flatten_node(n: &Value, out: &mut Vec<Value>) {
+                let mut copy = n.clone();
+                let children = copy.as_object_mut().and_then(|m| m.remove("children"));
+                out.push(copy);
+                if let Some(Value::Array(arr)) = children {
+                    for c in arr {
+                        flatten_node(&c, out);
+                    }
+                }
+            }
+            flatten_node(&root, &mut flat);
+            Ok(json!({ "nodes": flat }))
+        }
         "DOM.querySelector" => {
             let tid = require_tab()?;
             let node_id = params.get("nodeId").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -669,6 +700,17 @@ async fn execute_method(
             Ok(json!({}))
         }
         "Runtime.getProperties" => Ok(json!({ "result": [] })),
+        "Runtime.compileScript" => {
+            let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+            let valid = !expr.is_empty();
+            Ok(json!({ "scriptId": if valid { "nero-script-1" } else { "" } }))
+        }
+        "Runtime.runScript" => {
+            let tid = require_tab()?;
+            let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("undefined");
+            let res = fleet.eval_js_async(tid, expr, true).await?;
+            Ok(json!({ "result": res.result }))
+        }
         "Runtime.evaluate" => {
             let tid = require_tab()?;
             let expr = params
@@ -801,7 +843,7 @@ async fn execute_method(
             fleet.set_cache_disabled(disabled);
             Ok(json!({}))
         }
-        "Network.getCookies" | "Storage.getCookies" => {
+        "Network.getCookies" | "Storage.getCookies" | "Network.getAllCookies" => {
             let urls: Option<Vec<String>> = params.get("urls").and_then(|v| {
                 v.as_array().map(|a| {
                     a.iter()
@@ -811,6 +853,33 @@ async fn execute_method(
             });
             let cookies = fleet.get_cookies(tab_id, urls.as_deref())?;
             Ok(json!({ "cookies": cookies }))
+        }
+        "Network.emulateNetworkConditions" => Ok(json!({})),
+        "Storage.getUsageAndQuota" => {
+            let mut usage = 0usize;
+            if let Ok(ctx) = fleet.get_context("default") {
+                for map in ctx.origin_storage.read().values() {
+                    for (k, v) in map {
+                        usage += k.len() + v.len();
+                    }
+                }
+                for map in ctx.origin_idb.read().values() {
+                    for v in map.values() {
+                        usage += v.to_string().len();
+                    }
+                }
+                for map in ctx.origin_caches.read().values() {
+                    for v in map.values() {
+                        usage += v.to_string().len();
+                    }
+                }
+            }
+            Ok(json!({
+                "usage": usage,
+                "quota": 512 * 1024 * 1024u64,
+                "overrideActive": false,
+                "usageBreakdown": []
+            }))
         }
         "Network.setCookie" => {
             let c = Cookie {
@@ -1080,6 +1149,12 @@ async fn execute_method(
             }))
         }
         "Page.createIsolatedWorld" => Ok(json!({ "executionContextId": 2 })),
+        "Page.setBypassCSP" => Ok(json!({})),
+        "Page.getAppManifest" => {
+            let tid = require_tab()?;
+            let info = fleet.tab_info(tid)?;
+            Ok(json!({ "url": info.url, "errors": [], "data": "" }))
+        }
         "Log.enable" | "Log.disable" | "Security.enable" | "Security.disable" => Ok(json!({})),
         "Emulation.setDeviceMetricsOverride" => {
             let tid = require_tab()?;

@@ -1,4 +1,4 @@
-# Chrome DevTools Protocol (CDP v1.3) Compatibility Matrix (`v0.3.0`)
+# Chrome DevTools Protocol (CDP v1.3) Compatibility Matrix (`v0.4.0`)
 
 Nero Browser exposes standard Chromium discovery endpoints and WebSocket JSON-RPC 2.0 sessions with **real-time concurrent event streaming** (non-blocking reader + writer tasks so `Fetch.requestPaused` → `Fetch.fulfillRequest` never deadlocks).
 
@@ -21,19 +21,19 @@ Nero Browser exposes standard Chromium discovery endpoints and WebSocket JSON-RP
 
 | Domain | Supported Methods & Real-Time Events |
 |---|---|
-| **Browser** | `getVersion` *(`@nero-browser-0.3.0`)*, `getBrowserContexts`, `getWindowForTarget`, `close` |
-| **Target** | `getTargets`, `getTargetInfo`, `createTarget`, `closeTarget`, `attachToTarget`, `setDiscoverTargets`, `setAutoAttach` *(`flatten: true` with `sessionId`)*, `createBrowserContext`, `disposeBrowserContext`, events: `targetCreated`, `targetDestroyed`, `attachedToTarget` |
-| **Page** | `enable`, `disable`, `navigate`, `reload`, `goBack`, `goForward`, `getNavigationHistory`, `navigateToHistoryEntry`, `getFrameTree` *(with child `<iframe>`s)*, `getResourceTree`, `createIsolatedWorld`, `getLayoutMetrics`, `setDocumentContent`, `setLifecycleEventsEnabled`, `captureScreenshot` *(supports `fullPage`/`captureBeyondViewport`, rounded/shadowed PNG & SVG)*, `printToPDF` *(pure-Rust PDF 1.4 with Courier `<pre>`, tables, rules, `Page X of Y` footer)*, `addScriptToEvaluateOnNewDocument`, `removeScriptToEvaluateOnNewDocument`, `handleJavaScriptDialog`, `bringToFront`, events: `frameStartedLoading`, `frameNavigated`, `domContentEventFired`, `loadEventFired`, `frameStoppedLoading`, `javascriptDialogOpening` |
-| **DOM** | `enable`, `disable`, `getDocument`, `querySelector`, `querySelectorAll`, `getOuterHTML`, `setOuterHTML`, `getAttributes`, `setAttributeValue`, `getBoxModel`, `getContentQuads`, `scrollIntoViewIfNeeded`, `resolveNode`, `getNodeForLocation`, `focus`, `removeNode` |
+| **Browser** | `getVersion` *(`@nero-browser-0.4.0`)*, `getBrowserContexts`, `getWindowForTarget`, `close` |
+| **Target** | `getTargets`, `getTargetInfo`, `createTarget`, `closeTarget`, `activateTarget`, `attachToTarget`, `detachFromTarget`, `setDiscoverTargets`, `setAutoAttach` *(`flatten: true` with `sessionId`)*, `createBrowserContext`, `disposeBrowserContext`, events: `targetCreated`, `targetDestroyed`, `attachedToTarget` |
+| **Page** | `enable`, `disable`, `navigate`, `reload`, `goBack`, `goForward`, `getNavigationHistory`, `navigateToHistoryEntry`, `getFrameTree` *(with child `<iframe>`s)*, `getResourceTree`, `getAppManifest`, `setBypassCSP`, `createIsolatedWorld`, `getLayoutMetrics`, `setDocumentContent`, `setLifecycleEventsEnabled`, `captureScreenshot` *(supports `fullPage`/`captureBeyondViewport`, rounded/shadowed PNG & SVG)*, `printToPDF` *(pure-Rust PDF 1.4 with Courier `<pre>`, tables, rules, `Page X of Y` footer)*, `addScriptToEvaluateOnNewDocument`, `removeScriptToEvaluateOnNewDocument`, `handleJavaScriptDialog`, `bringToFront`, events: `frameStartedLoading`, `frameNavigated`, `domContentEventFired`, `loadEventFired`, `frameStoppedLoading`, `javascriptDialogOpening` |
+| **DOM** | `enable`, `disable`, `getDocument`, `getFlattenedDocument`, `querySelector`, `querySelectorAll`, `getOuterHTML`, `setOuterHTML`, `getAttributes`, `setAttributeValue`, `getBoxModel`, `getContentQuads`, `scrollIntoViewIfNeeded`, `resolveNode`, `getNodeForLocation`, `focus`, `removeNode` |
 | **DOMSnapshot** | `captureSnapshot` |
 | **Accessibility** | `enable`, `disable`, `getFullAXTree`, `getPartialAXTree` |
-| **Runtime** | `enable`, `disable`, `evaluate` *(persistent QuickJS-NG ES2023+ `LiveJsSession` with ES Modules, `awaitPromise`, live `fetch()`/`XHR`, WebCrypto `subtle.digest`)*, `callFunctionOn` *(with arguments)*, `getProperties`, `releaseObject`, `addBinding`, `removeBinding`, `runIfWaitingForDebugger`, events: `executionContextCreated`, `consoleAPICalled`, `exceptionThrown`, `bindingCalled` |
+| **Runtime** | `enable`, `disable`, `evaluate` *(persistent QuickJS-NG ES2023+ `LiveJsSession` with ES Modules, `IndexedDB`, `CacheStorage`, `WebSocket`, `EventSource`, `BroadcastChannel`, `ring` WebCrypto `digest`/`HMAC`/`AES-GCM`)*, `compileScript`, `runScript`, `callFunctionOn` *(with arguments)*, `getProperties`, `releaseObject`, `addBinding`, `removeBinding`, `runIfWaitingForDebugger`, events: `executionContextCreated`, `consoleAPICalled`, `exceptionThrown`, `bindingCalled` |
 | **Input** | `dispatchMouseEvent` *(single-fire click on `mouseReleased`, honors live `event.preventDefault()`)*, `dispatchKeyEvent`, `insertText` |
-| **Network** | `enable`, `disable`, `setBlockedURLs`, `setCacheDisabled`, `getCookies`, `setCookie`, `deleteCookies`, `clearBrowserCookies`, `setExtraHTTPHeaders`, `setUserAgentOverride`, `getResponseBody` *(keyed by `requestId`, binary `base64Encoded` supported)*, events: `requestWillBeSent`, `responseReceived`, `loadingFinished`, `loadingFailed` |
+| **Network** | `enable`, `disable`, `setBlockedURLs`, `setCacheDisabled`, `emulateNetworkConditions`, `getCookies`, `getAllCookies`, `setCookie`, `deleteCookies`, `clearBrowserCookies`, `setExtraHTTPHeaders`, `setUserAgentOverride`, `getResponseBody` *(keyed by `requestId`, binary `base64Encoded` supported)*, events: `requestWillBeSent`, `responseReceived`, `loadingFinished`, `loadingFailed` |
 | **Fetch** | `enable` *(with `patterns` glob + `resourceType`)*, `disable`, `continueRequest`, `failRequest`, `fulfillRequest`, event: `requestPaused` |
-| **CSS** | `enable`, `disable`, `getComputedStyleForNode` *(incl. `--*` custom properties)*, `getMatchedStylesForNode`, `getInlineStylesForNode` |
+| **CSS** | `enable`, `disable`, `getComputedStyleForNode` *(incl. `--*` custom properties, `aspect-ratio`, `content`, `overflow`)*, `getMatchedStylesForNode`, `getInlineStylesForNode` |
 | **Emulation** | `setDeviceMetricsOverride`, `setEmulatedMedia` *(`prefers-color-scheme`, `print`/`screen`)*, `setUserAgentOverride`, `setTimezoneOverride`, `setLocaleOverride` |
-| **Storage** | `getCookies`, `setCookies`, `clearDataForOrigin` |
+| **Storage** | `getCookies`, `setCookies`, `getUsageAndQuota` *(localStorage + IndexedDB + CacheStorage)*, `clearDataForOrigin` |
 | **Log** | `enable`, `disable` |
 | **Security** | `enable`, `disable` |
 | **Performance** | `enable`, `disable`, `getMetrics` (live RSS, budget, Hot/Warm/Frozen tab counts) |

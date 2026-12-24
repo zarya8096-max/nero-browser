@@ -1,5 +1,6 @@
 use crate::selector::{parse_selector_list, SelectorList};
 use nero_core::Viewport;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct Declaration {
@@ -89,10 +90,13 @@ pub struct StyleRule {
     pub media: Vec<MediaCondition>,
 }
 
+pub type KeyframeStop = (String, Vec<Declaration>);
+
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub imports: Vec<String>,
+    pub keyframes: HashMap<String, Vec<KeyframeStop>>,
 }
 
 impl Stylesheet {
@@ -100,8 +104,13 @@ impl Stylesheet {
         let cleaned = strip_comments(css);
         let mut rules = Vec::new();
         let mut imports = Vec::new();
-        parse_block(&cleaned, &[], &mut rules, &mut imports);
-        Self { rules, imports }
+        let mut keyframes = HashMap::new();
+        parse_block(&cleaned, &[], &mut rules, &mut imports, &mut keyframes);
+        Self {
+            rules,
+            imports,
+            keyframes,
+        }
     }
 }
 
@@ -157,6 +166,7 @@ fn parse_block(
     media_stack: &[MediaCondition],
     out: &mut Vec<StyleRule>,
     imports: &mut Vec<String>,
+    keyframes: &mut HashMap<String, Vec<KeyframeStop>>,
 ) {
     if media_stack.len() > 16 {
         return;
@@ -219,13 +229,20 @@ fn parse_block(
                     let cond_str = prelude.get(6..).unwrap_or("");
                     let mut next_stack = media_stack.to_vec();
                     next_stack.push(parse_media_condition(cond_str));
-                    parse_block(inner, &next_stack, out, imports);
+                    parse_block(inner, &next_stack, out, imports, keyframes);
+                } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes") {
+                    if let Some(name) = prelude.split_ascii_whitespace().nth(1) {
+                        let stops = parse_keyframes(inner);
+                        if !stops.is_empty() {
+                            keyframes.insert(name.to_string(), stops);
+                        }
+                    }
                 } else if lower.starts_with("@supports")
                     || lower.starts_with("@layer")
                     || lower.starts_with("@scope")
                 {
                     // Unwrap modern CSS cascade/feature blocks
-                    parse_block(inner, media_stack, out, imports);
+                    parse_block(inner, media_stack, out, imports, keyframes);
                 }
                 continue;
             }
@@ -486,4 +503,31 @@ fn extract_braces(s: &str, open_idx: usize) -> (&str, usize) {
         }
     }
     (&s[open_idx + 1..], s.len())
+}
+
+fn parse_keyframes(body: &str) -> Vec<KeyframeStop> {
+    let mut stops = Vec::new();
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let s = i;
+        while i < len && bytes[i] != b'{' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let sel = body[s..i].trim().to_string();
+        let (inner, after) = extract_braces(body, i);
+        i = after;
+        let decls = parse_declarations(inner);
+        if !sel.is_empty() && !decls.is_empty() {
+            stops.push((sel, decls));
+        }
+    }
+    stops
 }

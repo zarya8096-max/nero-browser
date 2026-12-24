@@ -78,6 +78,8 @@ pub struct LayoutBox {
 pub struct LayoutTree {
     pub boxes: HashMap<NodeId, LayoutBox>,
     pub paint_order: Vec<NodeId>,
+    /// Generated `::before` (`is_after=false`) and `::after` (`is_after=true`) boxes.
+    pub pseudo_boxes: Vec<(NodeId, bool, String, BoxRect)>,
     pub document_height: f32,
     pub viewport: Viewport,
 }
@@ -87,6 +89,7 @@ impl LayoutTree {
         let mut tree = Self {
             boxes: HashMap::with_capacity(doc.node_count() / 2),
             paint_order: Vec::with_capacity(doc.node_count() / 2),
+            pseudo_boxes: Vec::new(),
             document_height: viewport.height as f32,
             viewport,
         };
@@ -270,9 +273,26 @@ impl LayoutTree {
         let content_h = (content_end_y - inner_y).max(intrinsic_h.unwrap_or(0.0));
         let mut outer_h = if let Some(h) = st.height {
             if st.box_sizing_border_box { h } else { h + pad_y }
+        } else if let Some(ar) = st.aspect_ratio {
+            let content_w = (outer_w - pad_x).max(0.0);
+            ((content_w / ar).max(content_h) + pad_y).max(intrinsic_h.unwrap_or(0.0))
         } else {
             (content_h + pad_y).max(intrinsic_h.unwrap_or(0.0))
         };
+        if let Some(before_st) = styles.before(id) {
+            if let Some(ref txt) = before_st.content {
+                let bh = before_st.line_height.max(14.0);
+                let bw = (txt.chars().count() as f32 * before_st.font_size * 0.56).min(inner_w.max(8.0));
+                self.pseudo_boxes.push((id, false, txt.clone(), BoxRect { x: inner_x, y: inner_y, width: bw, height: bh }));
+            }
+        }
+        if let Some(after_st) = styles.after(id) {
+            if let Some(ref txt) = after_st.content {
+                let ah = after_st.line_height.max(14.0);
+                let aw = (txt.chars().count() as f32 * after_st.font_size * 0.56).min(inner_w.max(8.0));
+                self.pseudo_boxes.push((id, true, txt.clone(), BoxRect { x: inner_x, y: (inner_y + content_h - ah).max(inner_y), width: aw, height: ah }));
+            }
+        }
         if let Some(min_h) = st.min_height {
             outer_h = outer_h.max(if st.box_sizing_border_box { min_h } else { min_h + pad_y });
         }
@@ -742,7 +762,31 @@ impl LayoutTree {
     ) -> f32 {
         let col_gap = st.column_gap;
         let row_gap = st.row_gap;
-        let cols = st.grid_columns.max(1) as usize;
+        let cols = if !st.grid_template_areas.is_empty() {
+            st.grid_template_areas
+                .iter()
+                .map(|r| r.len())
+                .max()
+                .unwrap_or(1)
+                .max(st.grid_columns as usize)
+        } else {
+            st.grid_columns.max(1) as usize
+        };
+        let mut area_bounds: HashMap<&str, (usize, usize)> = HashMap::new();
+        for row in &st.grid_template_areas {
+            for (ci, name) in row.iter().enumerate() {
+                if name == "." {
+                    continue;
+                }
+                area_bounds
+                    .entry(name.as_str())
+                    .and_modify(|(c0, c1)| {
+                        *c0 = (*c0).min(ci);
+                        *c1 = (*c1).max(ci + 1);
+                    })
+                    .or_insert((ci, ci + 1));
+            }
+        }
         let avail_tracks = (inner_w - col_gap * cols.saturating_sub(1) as f32).max(0.0);
 
         let col_widths: Vec<f32> = if !st.grid_template_columns.is_empty() {
@@ -801,8 +845,15 @@ impl LayoutTree {
                 self.layout_node(doc, styles, child, inner_x, cursor_y, inner_w, child_cb, None, depth + 1);
                 continue;
             }
-            let span = (cst.grid_column_span.max(1) as usize).min(cols);
-            if let Some(start) = cst.grid_column_start {
+            let mut span = (cst.grid_column_span.max(1) as usize).min(cols);
+            let mut explicit_start = cst.grid_column_start;
+            if let Some(ref area) = cst.grid_area {
+                if let Some(&(c0, c1)) = area_bounds.get(area.as_str()) {
+                    explicit_start = Some((c0 + 1) as u16);
+                    span = (c1 - c0).clamp(1, cols);
+                }
+            }
+            if let Some(start) = explicit_start {
                 let target_col = (start.saturating_sub(1) as usize).min(cols - 1);
                 if target_col < col_idx && !row_items.is_empty() {
                     self.stretch_grid_row(&row_items, row_h, styles);

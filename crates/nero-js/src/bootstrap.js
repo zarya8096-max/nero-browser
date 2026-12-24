@@ -1071,22 +1071,59 @@
   };
 
   let __historyState = null;
+  let __histStack = [{ url: __call("env").url, state: null }];
+  let __histIdx = 0;
+  function __emitPopOrHash(prevUrl, nextUrl, state) {
+    Promise.resolve().then(() => {
+      window.dispatchEvent(Object.assign(new Event("popstate"), { state }));
+      try {
+        const ph = new URL(prevUrl).hash;
+        const nh = new URL(nextUrl).hash;
+        if (ph !== nh) {
+          window.dispatchEvent(Object.assign(new Event("hashchange"), { oldURL: prevUrl, newURL: nextUrl }));
+        }
+      } catch {}
+    });
+  }
   const history = {
     get state() { return __historyState; },
-    get length() { return __call("env").historyLen || 1; },
+    get length() { return Math.max(__histStack.length, __call("env").historyLen || 1); },
     pushState(state, _title, url) {
-      __historyState = state;
+      __historyState = structuredClone(state);
+      const prev = __call("env").url;
       if (url !== undefined && url !== null) __call("historyPush", { url: String(url) });
+      const next = __call("env").url;
+      __histStack = __histStack.slice(0, __histIdx + 1);
+      __histStack.push({ url: next, state: __historyState });
+      __histIdx = __histStack.length - 1;
+      if (prev !== next) {
+        try {
+          if (new URL(prev).hash !== new URL(next).hash) {
+            Promise.resolve().then(() => window.dispatchEvent(Object.assign(new Event("hashchange"), { oldURL: prev, newURL: next })));
+          }
+        } catch {}
+      }
     },
     replaceState(state, _title, url) {
-      __historyState = state;
+      __historyState = structuredClone(state);
       if (url !== undefined && url !== null) __call("historyReplace", { url: String(url) });
+      __histStack[__histIdx] = { url: __call("env").url, state: __historyState };
     },
-    back() {},
-    forward() {},
-    go() {},
+    go(delta = 0) {
+      const target = __histIdx + (Number(delta) || 0);
+      if (target < 0 || target >= __histStack.length || target === __histIdx) return;
+      const prev = __call("env").url;
+      __histIdx = target;
+      const entry = __histStack[__histIdx];
+      __historyState = entry.state;
+      __call("historyReplace", { url: entry.url });
+      __emitPopOrHash(prev, entry.url, entry.state);
+    },
+    back() { history.go(-1); },
+    forward() { history.go(1); },
   };
 
+  let __clipboardText = "";
   const navigator = {
     userAgent: __env.ua,
     platform: __env.platform,
@@ -1101,6 +1138,7 @@
     maxTouchPoints: __env.hasTouch ? 5 : 0,
     plugins: [],
     mimeTypes: [],
+    connection: { effectiveType: "4g", rtt: 50, downlink: 10, saveData: false, addEventListener() {}, removeEventListener() {} },
     userAgentData: {
       mobile: __env.isMobile,
       platform: __env.secChUaPlatform.replace(/"/g, ""),
@@ -1109,8 +1147,20 @@
         { brand: "Google Chrome", version: "134" },
       ],
     },
-    permissions: { query: () => Promise.resolve({ state: "prompt" }) },
-    clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") },
+    permissions: { query: () => Promise.resolve({ state: "prompt", onchange: null, addEventListener() {} }) },
+    clipboard: {
+      writeText: (t) => { __clipboardText = String(t ?? ""); return Promise.resolve(); },
+      readText: () => Promise.resolve(__clipboardText),
+    },
+    serviceWorker: {
+      controller: null,
+      ready: new Promise(() => {}),
+      register: () => Promise.resolve({ scope: __call("env").origin + "/", active: null, installing: null, waiting: null, update: () => Promise.resolve(), unregister: () => Promise.resolve(true), addEventListener() {} }),
+      getRegistration: () => Promise.resolve(undefined),
+      getRegistrations: () => Promise.resolve([]),
+      addEventListener() {},
+      removeEventListener() {},
+    },
     sendBeacon: (url, data) => {
       try { __call("netFetch", { url: String(url), method: "POST", bodyB64: __encodeBody(data, new Headers()) }); return true; }
       catch { return false; }
@@ -1163,6 +1213,57 @@
     createComment: (txt) => __wrapNode(__call("createComment", { text: String(txt) })),
     createDocumentFragment: () => new DocumentFragment(),
     createEvent: (t) => new Event(t),
+    createTreeWalker: (root, whatToShow = 0xffffffff, filter = null) => {
+      const list = [];
+      const walk = (node) => {
+        if (!node) return;
+        const mask = node.nodeType === 1 ? 1 : node.nodeType === 3 ? 4 : node.nodeType === 8 ? 128 : 0;
+        if (!mask || (whatToShow & mask)) {
+          const acc = !filter ? 1 : (typeof filter === "function" ? filter(node) : (filter.acceptNode ? filter.acceptNode(node) : 1));
+          if (acc === 1 && node !== root) list.push(node);
+        }
+        const ch = node.childNodes || [];
+        for (let i = 0; i < ch.length; i++) walk(ch[i]);
+      };
+      walk(root);
+      let idx = -1;
+      const tw = {
+        root, whatToShow, filter,
+        get currentNode() { return idx >= 0 && idx < list.length ? list[idx] : root; },
+        set currentNode(n) { const f = list.indexOf(n); idx = f; },
+        nextNode() { if (idx + 1 < list.length) { idx++; return list[idx]; } return null; },
+        previousNode() { if (idx > 0) { idx--; return list[idx]; } return null; },
+        firstChild() { idx = list.length ? 0 : -1; return idx >= 0 ? list[0] : null; },
+        lastChild() { idx = list.length ? list.length - 1 : -1; return idx >= 0 ? list[idx] : null; },
+      };
+      return tw;
+    },
+    createNodeIterator: (root, whatToShow, filter) => document.createTreeWalker(root, whatToShow, filter),
+    createRange: () => {
+      let _start = null, _end = null;
+      return {
+        get startContainer() { return _start; },
+        get endContainer() { return _end; },
+        get collapsed() { return _start === _end; },
+        selectNode(n) { _start = n; _end = n; },
+        selectNodeContents(n) { _start = n; _end = n; },
+        setStart(n) { _start = n; },
+        setEnd(n) { _end = n; },
+        collapse(toStart) { if (toStart) _end = _start; else _start = _end; },
+        getBoundingClientRect() { return _start && _start.getBoundingClientRect ? _start.getBoundingClientRect() : { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+        cloneContents() { const f = new DocumentFragment(); if (_start && _start.outerHTML) { const d = document.createElement("div"); d.innerHTML = _start.innerHTML || ""; f.appendChild(d); } return f; },
+        toString() { return _start ? (_start.textContent || "") : ""; },
+      };
+    },
+    get styleSheets() {
+      return document.querySelectorAll("style").map((el, i) => ({
+        index: i,
+        ownerNode: el,
+        cssRules: [],
+        insertRule() { return 0; },
+        deleteRule() {},
+      }));
+    },
     write: (...parts) => { __call("docWrite", { html: parts.join("") }); },
     writeln: (...parts) => { __call("docWrite", { html: parts.join("") + "\n" }); },
     addEventListener: (type, fn, opts) => __addListener(-2, String(type), fn, opts),
@@ -1190,6 +1291,13 @@
     debug: (...a) => __call("console", { level: "debug", text: a.map(String).join(" ") }),
   };
 
+  function __toBytes(data) {
+    return data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : __utf8Enc.encode(String(data ?? ""));
+  }
   const crypto = {
     randomUUID: () => __call("randomUUID"),
     getRandomValues(arr) {
@@ -1202,25 +1310,102 @@
     subtle: {
       async digest(algorithm, data) {
         const algo = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || "";
-        const u8 = data instanceof ArrayBuffer
-          ? new Uint8Array(data)
-          : ArrayBuffer.isView(data)
-            ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-            : __utf8Enc.encode(String(data ?? ""));
-        const res = __call("cryptoDigest", { algo, dataB64: __bytesToBase64(u8) });
+        const res = __call("cryptoDigest", { algo, dataB64: __bytesToBase64(__toBytes(data)) });
         if (!res || !res.ok) throw new Error((res && res.error) || "digest failed");
+        return __base64ToBytes(res.b64).buffer;
+      },
+      async importKey(format, keyData, algorithm, extractable, usages) {
+        if (format !== "raw") throw new Error("only raw importKey supported");
+        const algoObj = typeof algorithm === "string" ? { name: algorithm } : Object.assign({}, algorithm);
+        const raw = new Uint8Array(__toBytes(keyData));
+        return { type: "secret", extractable: !!extractable, algorithm: algoObj, usages: Array.from(usages || []), _raw: raw };
+      },
+      async generateKey(algorithm, extractable, usages) {
+        const algoObj = typeof algorithm === "string" ? { name: algorithm } : Object.assign({}, algorithm);
+        const n = (algoObj.name || "").toUpperCase();
+        const byteLen = n === "AES-GCM" ? ((algoObj.length || 256) / 8) : 32;
+        const raw = new Uint8Array(byteLen);
+        crypto.getRandomValues(raw);
+        return { type: "secret", extractable: !!extractable, algorithm: algoObj, usages: Array.from(usages || []), _raw: raw };
+      },
+      async exportKey(format, key) {
+        if (format !== "raw" || !key || !key._raw) throw new Error("unsupported exportKey");
+        return key._raw.slice().buffer;
+      },
+      async sign(algorithm, key, data) {
+        const name = (typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || (key && key.algorithm && key.algorithm.name) || "").toUpperCase();
+        if (name !== "HMAC") throw new Error("unsupported sign algorithm: " + name);
+        const h = (key && key.algorithm && key.algorithm.hash);
+        const hash = typeof h === "string" ? h : (h && h.name) || "SHA-256";
+        const res = __call("cryptoHmac", { op: "sign", hash, keyB64: __bytesToBase64(key._raw), dataB64: __bytesToBase64(__toBytes(data)) });
+        if (!res || !res.ok) throw new Error((res && res.error) || "hmac sign failed");
+        return __base64ToBytes(res.b64).buffer;
+      },
+      async verify(algorithm, key, sig, data) {
+        const name = (typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name) || (key && key.algorithm && key.algorithm.name) || "").toUpperCase();
+        if (name !== "HMAC") throw new Error("unsupported verify algorithm: " + name);
+        const h = (key && key.algorithm && key.algorithm.hash);
+        const hash = typeof h === "string" ? h : (h && h.name) || "SHA-256";
+        const res = __call("cryptoHmac", { op: "verify", hash, keyB64: __bytesToBase64(key._raw), dataB64: __bytesToBase64(__toBytes(data)), sigB64: __bytesToBase64(__toBytes(sig)) });
+        return !!(res && res.ok && res.valid);
+      },
+      async encrypt(algorithm, key, data) {
+        const name = ((algorithm && algorithm.name) || "").toUpperCase();
+        if (name !== "AES-GCM") throw new Error("unsupported encrypt algorithm: " + name);
+        const aadB64 = algorithm.additionalData ? __bytesToBase64(__toBytes(algorithm.additionalData)) : "";
+        const res = __call("cryptoAesGcm", { op: "encrypt", keyB64: __bytesToBase64(key._raw), ivB64: __bytesToBase64(__toBytes(algorithm.iv)), aadB64, dataB64: __bytesToBase64(__toBytes(data)) });
+        if (!res || !res.ok) throw new Error((res && res.error) || "aes-gcm encrypt failed");
+        return __base64ToBytes(res.b64).buffer;
+      },
+      async decrypt(algorithm, key, data) {
+        const name = ((algorithm && algorithm.name) || "").toUpperCase();
+        if (name !== "AES-GCM") throw new Error("unsupported decrypt algorithm: " + name);
+        const aadB64 = algorithm.additionalData ? __bytesToBase64(__toBytes(algorithm.additionalData)) : "";
+        const res = __call("cryptoAesGcm", { op: "decrypt", keyB64: __bytesToBase64(key._raw), ivB64: __bytesToBase64(__toBytes(algorithm.iv)), aadB64, dataB64: __bytesToBase64(__toBytes(data)) });
+        if (!res || !res.ok) throw new Error((res && res.error) || "aes-gcm decrypt failed");
         return __base64ToBytes(res.b64).buffer;
       },
     },
   };
 
+  const __perfEntries = [];
+  const __perfObservers = new Set();
   const performance = {
     now: () => __call("perfNow"),
     timeOrigin: Date.now(),
-    mark: () => {},
-    measure: () => {},
-    getEntriesByType: () => [],
+    mark(name) {
+      const e = { name: String(name), entryType: "mark", startTime: __call("perfNow"), duration: 0 };
+      __perfEntries.push(e);
+      for (const po of __perfObservers) po._notify([e]);
+      return e;
+    },
+    measure(name, startMark, endMark) {
+      const find = (m) => { for (let i = __perfEntries.length - 1; i >= 0; i--) if (__perfEntries[i].name === m) return __perfEntries[i].startTime; return 0; };
+      const st = startMark ? find(startMark) : 0;
+      const en = endMark ? find(endMark) : __call("perfNow");
+      const e = { name: String(name), entryType: "measure", startTime: st, duration: Math.max(0, en - st) };
+      __perfEntries.push(e);
+      for (const po of __perfObservers) po._notify([e]);
+      return e;
+    },
+    getEntries() { return __perfEntries.slice(); },
+    getEntriesByType(t) { return __perfEntries.filter((e) => e.entryType === t); },
+    getEntriesByName(n) { return __perfEntries.filter((e) => e.name === n); },
+    clearMarks(n) { for (let i = __perfEntries.length - 1; i >= 0; i--) if (__perfEntries[i].entryType === "mark" && (!n || __perfEntries[i].name === n)) __perfEntries.splice(i, 1); },
+    clearMeasures(n) { for (let i = __perfEntries.length - 1; i >= 0; i--) if (__perfEntries[i].entryType === "measure" && (!n || __perfEntries[i].name === n)) __perfEntries.splice(i, 1); },
   };
+  class PerformanceObserver {
+    constructor(cb) { this._cb = cb; this._types = []; }
+    observe(opts = {}) { this._types = opts.entryTypes || (opts.type ? [opts.type] : []); __perfObservers.add(this); }
+    disconnect() { __perfObservers.delete(this); }
+    takeRecords() { return []; }
+    _notify(items) {
+      const matched = this._types.length ? items.filter((e) => this._types.includes(e.entryType)) : items;
+      if (matched.length && typeof this._cb === "function") {
+        Promise.resolve().then(() => this._cb({ getEntries: () => matched }, this));
+      }
+    }
+  }
 
   const chrome = {
     runtime: {},
@@ -1295,8 +1480,419 @@
   function requestAnimationFrame(fn) { return setTimeout(() => fn(performance.now()), 16); }
   function cancelAnimationFrame(id) { clearTimeout(id); }
 
-  function structuredClone(val) {
-    return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+  function structuredClone(val, seen = new WeakMap()) {
+    if (val === null || typeof val !== "object") return val;
+    if (seen.has(val)) return seen.get(val);
+    if (val instanceof Date) return new Date(val.getTime());
+    if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+    if (val instanceof ArrayBuffer) return val.slice(0);
+    if (ArrayBuffer.isView(val)) {
+      const copy = new Uint8Array(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+      return new val.constructor(copy.buffer);
+    }
+    if (val instanceof Map) {
+      const m = new Map(); seen.set(val, m);
+      for (const [k, v] of val.entries()) m.set(structuredClone(k, seen), structuredClone(v, seen));
+      return m;
+    }
+    if (val instanceof Set) {
+      const s = new Set(); seen.set(val, s);
+      for (const v of val.values()) s.add(structuredClone(v, seen));
+      return s;
+    }
+    if (Array.isArray(val)) {
+      const a = []; seen.set(val, a);
+      for (let i = 0; i < val.length; i++) a[i] = structuredClone(val[i], seen);
+      return a;
+    }
+    const o = {}; seen.set(val, o);
+    for (const k of Object.keys(val)) o[k] = structuredClone(val[k], seen);
+    return o;
+  }
+
+  // ---------- Origin-Scoped IndexedDB ----------
+  class IDBKeyRange {
+    constructor(lower, upper, lowerOpen, upperOpen) {
+      this.lower = lower; this.upper = upper;
+      this.lowerOpen = !!lowerOpen; this.upperOpen = !!upperOpen;
+    }
+    includes(k) {
+      if (this.lower !== undefined && (this.lowerOpen ? !(k > this.lower) : !(k >= this.lower))) return false;
+      if (this.upper !== undefined && (this.upperOpen ? !(k < this.upper) : !(k <= this.upper))) return false;
+      return true;
+    }
+    static only(v) { return new IDBKeyRange(v, v, false, false); }
+    static lowerBound(l, o = false) { return new IDBKeyRange(l, undefined, o, true); }
+    static upperBound(u, o = false) { return new IDBKeyRange(undefined, u, true, o); }
+    static bound(l, u, lo = false, uo = false) { return new IDBKeyRange(l, u, lo, uo); }
+  }
+  class __IDBRequest {
+    constructor() { this.result = undefined; this.error = null; this.readyState = "pending"; this.onsuccess = null; this.onerror = null; this._l = {}; }
+    addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+    _emit(t) {
+      const ev = { type: t, target: this };
+      if (typeof this["on" + t] === "function") this["on" + t](ev);
+      for (const fn of (this._l[t] || [])) fn(ev);
+    }
+    _resolve(val) {
+      Promise.resolve().then(() => { this.readyState = "done"; this.result = val; this._emit("success"); });
+    }
+    _reject(err) {
+      Promise.resolve().then(() => { this.readyState = "done"; this.error = err; this._emit("error"); });
+    }
+  }
+  function __idbCommit(db) {
+    __call("idbSave", { name: db.name, data: db._data });
+  }
+  class __IDBObjectStore {
+    constructor(db, name) { this._db = db; this.name = name; }
+    _store() { return this._db._data.stores[this.name]; }
+    get keyPath() { return this._store().keyPath; }
+    _keyFor(val, key) {
+      if (key !== undefined) return String(key);
+      if (this.keyPath && val && typeof val === "object") return String(val[this.keyPath]);
+      const st = this._store();
+      st.autoSeq = (st.autoSeq || 0) + 1;
+      return String(st.autoSeq);
+    }
+    put(val, key) {
+      const req = new __IDBRequest();
+      const k = this._keyFor(val, key);
+      this._store().records[k] = structuredClone(val);
+      __idbCommit(this._db);
+      req._resolve(k);
+      return req;
+    }
+    add(val, key) {
+      const req = new __IDBRequest();
+      const k = this._keyFor(val, key);
+      if (k in this._store().records) { req._reject(new Error("ConstraintError: key already exists")); return req; }
+      this._store().records[k] = structuredClone(val);
+      __idbCommit(this._db);
+      req._resolve(k);
+      return req;
+    }
+    get(key) {
+      const req = new __IDBRequest();
+      const recs = this._store().records;
+      const k = String(key);
+      req._resolve(k in recs ? structuredClone(recs[k]) : undefined);
+      return req;
+    }
+    delete(key) {
+      const req = new __IDBRequest();
+      delete this._store().records[String(key)];
+      __idbCommit(this._db);
+      req._resolve(undefined);
+      return req;
+    }
+    clear() {
+      const req = new __IDBRequest();
+      this._store().records = {};
+      __idbCommit(this._db);
+      req._resolve(undefined);
+      return req;
+    }
+    getAll(query) {
+      const req = new __IDBRequest();
+      const recs = this._store().records;
+      const out = [];
+      for (const k of Object.keys(recs)) {
+        if (!query || (query instanceof IDBKeyRange ? query.includes(k) : String(query) === k)) {
+          out.push(structuredClone(recs[k]));
+        }
+      }
+      req._resolve(out);
+      return req;
+    }
+    getAllKeys() { const req = new __IDBRequest(); req._resolve(Object.keys(this._store().records)); return req; }
+    count() { const req = new __IDBRequest(); req._resolve(Object.keys(this._store().records).length); return req; }
+    createIndex() { return {}; }
+    openCursor() {
+      const req = new __IDBRequest();
+      const entries = Object.entries(this._store().records);
+      let i = 0;
+      const step = () => {
+        if (i >= entries.length) { req._resolve(null); return; }
+        const [key, value] = entries[i++];
+        req._resolve({ key, primaryKey: key, value: structuredClone(value), continue: step });
+      };
+      step();
+      return req;
+    }
+  }
+  class __IDBDatabase {
+    constructor(name, data) { this.name = name; this._data = data; }
+    get version() { return this._data.version; }
+    get objectStoreNames() { return Object.keys(this._data.stores); }
+    createObjectStore(name, opts = {}) {
+      if (!this._data.stores[name]) {
+        this._data.stores[name] = { keyPath: opts.keyPath || null, autoIncrement: !!opts.autoIncrement, autoSeq: 0, records: {} };
+        __idbCommit(this);
+      }
+      return new __IDBObjectStore(this, name);
+    }
+    deleteObjectStore(name) { delete this._data.stores[name]; __idbCommit(this); }
+    transaction(names) {
+      const list = Array.isArray(names) ? names : [names];
+      const tx = {
+        objectStoreNames: list, oncomplete: null, onerror: null,
+        objectStore: (n) => new __IDBObjectStore(this, String(n)),
+        abort() {},
+        commit() { if (typeof tx.oncomplete === "function") tx.oncomplete({ type: "complete" }); },
+      };
+      Promise.resolve().then(() => { if (typeof tx.oncomplete === "function") tx.oncomplete({ type: "complete" }); });
+      return tx;
+    }
+    close() {}
+  }
+  const indexedDB = {
+    open(name, version) {
+      const req = new __IDBRequest();
+      req.onupgradeneeded = null;
+      const existing = __call("idbLoad", { name: String(name) });
+      const prevVer = existing ? (existing.version || 1) : 0;
+      const nextVer = version !== undefined ? Number(version) : (prevVer || 1);
+      const data = existing || { version: nextVer, stores: {} };
+      const needUpgrade = !existing || nextVer > prevVer;
+      if (needUpgrade) data.version = nextVer;
+      const db = new __IDBDatabase(String(name), data);
+      Promise.resolve().then(() => {
+        req.result = db;
+        if (needUpgrade) {
+          __idbCommit(db);
+          req._emit("upgradeneeded");
+        }
+        req.readyState = "done";
+        req._emit("success");
+      });
+      return req;
+    },
+    deleteDatabase(name) {
+      const req = new __IDBRequest();
+      __call("idbDelete", { name: String(name) });
+      req._resolve(undefined);
+      return req;
+    },
+    databases() { return Promise.resolve(__call("idbList") || []); },
+  };
+
+  // ---------- Origin-Scoped CacheStorage ----------
+  class __Cache {
+    constructor(name) { this._name = String(name); }
+    _load() { return __call("cacheLoad", { name: this._name }) || {}; }
+    _save(map) { __call("cacheSave", { name: this._name, data: map }); }
+    _key(req) { return typeof req === "string" ? req : (req && req.url) || String(req); }
+    async put(req, resp) {
+      const map = this._load();
+      const bodyText = resp && resp.clone ? await resp.clone().text() : (resp && resp.bodyText) || "";
+      const hdrs = {};
+      if (resp && resp.headers && resp.headers.forEach) resp.headers.forEach((v, k) => { hdrs[k] = v; });
+      map[this._key(req)] = { status: (resp && resp.status) || 200, statusText: (resp && resp.statusText) || "OK", headers: hdrs, body: bodyText };
+      this._save(map);
+    }
+    async add(req) { const r = await fetch(req); await this.put(req, r); }
+    async addAll(reqs) { for (const r of reqs) await this.add(r); }
+    async match(req) {
+      const entry = this._load()[this._key(req)];
+      return entry ? new Response(entry.body, { status: entry.status, statusText: entry.statusText, headers: entry.headers }) : undefined;
+    }
+    async matchAll(req) {
+      if (req !== undefined) { const m = await this.match(req); return m ? [m] : []; }
+      return Object.values(this._load()).map((e) => new Response(e.body, { status: e.status, statusText: e.statusText, headers: e.headers }));
+    }
+    async delete(req) {
+      const map = this._load();
+      const k = this._key(req);
+      const had = k in map;
+      delete map[k];
+      if (had) this._save(map);
+      return had;
+    }
+    async keys() { return Object.keys(this._load()).map((u) => new Request(u)); }
+  }
+  const caches = {
+    async open(name) {
+      const c = new __Cache(name);
+      if (!__call("cacheLoad", { name: String(name) })) c._save({});
+      return c;
+    },
+    async has(name) { return (__call("cacheKeys") || []).includes(String(name)); },
+    async delete(name) { return !!__call("cacheDelete", { name: String(name) }); },
+    async keys() { return __call("cacheKeys") || []; },
+    async match(req) {
+      for (const name of (__call("cacheKeys") || [])) {
+        const hit = await new __Cache(name).match(req);
+        if (hit) return hit;
+      }
+      return undefined;
+    },
+  };
+
+  // ---------- BroadcastChannel ----------
+  const __channels = new Map();
+  class BroadcastChannel {
+    constructor(name) {
+      this.name = String(name);
+      this.onmessage = null;
+      this._l = [];
+      let set = __channels.get(this.name);
+      if (!set) { set = new Set(); __channels.set(this.name, set); }
+      set.add(this);
+    }
+    postMessage(data) {
+      const payload = structuredClone(data);
+      const peers = __channels.get(this.name);
+      if (!peers) return;
+      Promise.resolve().then(() => {
+        for (const p of peers) {
+          if (p === this) continue;
+          const ev = new MessageEvent("message", { data: structuredClone(payload), origin: __call("env").origin });
+          if (typeof p.onmessage === "function") p.onmessage(ev);
+          for (const fn of p._l) fn(ev);
+        }
+      });
+    }
+    addEventListener(t, fn) { if (t === "message") this._l.push(fn); }
+    removeEventListener(t, fn) { if (t === "message") this._l = this._l.filter((f) => f !== fn); }
+    close() { const s = __channels.get(this.name); if (s) s.delete(this); }
+  }
+
+  // ---------- Live WebSocket & Server-Sent Events (EventSource) ----------
+  const __activeSockets = new Set();
+  class WebSocket {
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = 0;
+      this.binaryType = "arraybuffer";
+      this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+      this._l = {};
+      const res = __call("wsOpen", { url: this.url });
+      if (!res || !res.ok) {
+        this._id = 0;
+        this.readyState = 3;
+        Promise.resolve().then(() => {
+          this._emit("error", new Event("error"));
+          this._emit("close", Object.assign(new Event("close"), { code: 1006, reason: (res && res.error) || "connect failed", wasClean: false }));
+        });
+      } else {
+        this._id = res.id;
+        this.url = res.url || this.url;
+        this._opened = false;
+        __activeSockets.add(this);
+      }
+    }
+    addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+    removeEventListener(t, fn) { this._l[t] = (this._l[t] || []).filter((f) => f !== fn); }
+    _emit(t, ev) {
+      if (typeof this["on" + t] === "function") this["on" + t](ev);
+      for (const fn of (this._l[t] || [])) fn(ev);
+    }
+    _poll() {
+      if (!this._id) return;
+      const st = __call("wsPoll", { id: this._id });
+      if (!st) return;
+      if (!this._opened && (st.ready_state === 1 || (st.messages && st.messages.length))) {
+        this._opened = true;
+        this.readyState = 1;
+        this._emit("open", new Event("open"));
+      }
+      for (const m of (st.messages || [])) {
+        const data = m.is_binary ? __base64ToBytes(m.data).buffer : m.data;
+        this._emit("message", new MessageEvent("message", { data, origin: this.url }));
+      }
+      if (st.error && !this._errored) {
+        this._errored = true;
+        this._emit("error", new Event("error"));
+      }
+      if (st.ready_state === 3 && this.readyState !== 3) {
+        this.readyState = 3;
+        __activeSockets.delete(this);
+        this._emit("close", Object.assign(new Event("close"), { code: st.close_code || 1000, reason: st.close_reason || "", wasClean: st.close_code === 1000 }));
+      }
+    }
+    send(data) {
+      if (this.readyState !== 1) this._poll();
+      const isBin = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+      const payload = isBin ? __bytesToBase64(__toBytes(data)) : String(data);
+      const res = __call("wsSend", { id: this._id, data: payload, isBinary: isBin });
+      if (!res || !res.ok) throw new Error((res && res.error) || "ws send failed");
+    }
+    close() {
+      if (this._id) __call("wsClose", { id: this._id });
+      this.readyState = 3;
+      __activeSockets.delete(this);
+    }
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+
+  class EventSource {
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = 0;
+      this.onopen = null; this.onmessage = null; this.onerror = null;
+      this._l = {};
+      fetch(this.url, { headers: { Accept: "text/event-stream" } }).then(async (resp) => {
+        if (!resp.ok) { this.readyState = 2; this._emit("error", new Event("error")); return; }
+        this.readyState = 1;
+        this._emit("open", new Event("open"));
+        const text = await resp.text();
+        let evName = "message", dataLines = [], lastId = "";
+        for (const rawLine of text.split(/\r?\n/)) {
+          if (rawLine === "") {
+            if (dataLines.length) {
+              this._emit(evName, Object.assign(new MessageEvent(evName, { data: dataLines.join("\n"), origin: this.url }), { lastEventId: lastId }));
+              evName = "message"; dataLines = [];
+            }
+          } else if (rawLine.startsWith("data:")) {
+            dataLines.push(rawLine.slice(5).replace(/^ /, ""));
+          } else if (rawLine.startsWith("event:")) {
+            evName = rawLine.slice(6).trim() || "message";
+          } else if (rawLine.startsWith("id:")) {
+            lastId = rawLine.slice(3).trim();
+          }
+        }
+        this.readyState = 2;
+      }).catch(() => { this.readyState = 2; this._emit("error", new Event("error")); });
+    }
+    addEventListener(t, fn) { (this._l[t] = this._l[t] || []).push(fn); }
+    removeEventListener(t, fn) { this._l[t] = (this._l[t] || []).filter((f) => f !== fn); }
+    _emit(t, ev) {
+      if (typeof this["on" + t] === "function") this["on" + t](ev);
+      for (const fn of (this._l[t] || [])) fn(ev);
+    }
+    close() { this.readyState = 2; }
+  }
+  EventSource.CONNECTING = 0; EventSource.OPEN = 1; EventSource.CLOSED = 2;
+
+  if (!Promise.withResolvers) {
+    Promise.withResolvers = function () {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+  }
+  if (!URL.canParse) {
+    URL.canParse = function (u, base) {
+      try { new URL(u, base); return true; } catch { return false; }
+    };
+  }
+  if (!AbortSignal.timeout) {
+    AbortSignal.timeout = function (ms) {
+      const c = new AbortController();
+      setTimeout(() => c.abort(new Error("TimeoutError")), ms);
+      return c.signal;
+    };
+  }
+  if (!AbortSignal.any) {
+    AbortSignal.any = function (signals) {
+      const c = new AbortController();
+      for (const s of signals || []) {
+        if (s && s.aborted) { c.abort(s.reason); break; }
+        if (s && s.addEventListener) s.addEventListener("abort", () => c.abort(s.reason));
+      }
+      return c.signal;
+    };
   }
 
   function alert(msg) { __call("dialog", { kind: "alert", message: String(msg ?? "") }); }
@@ -1330,6 +1926,9 @@
         __timers.push(t);
       }
       globalThis.__neroFlushMutations();
+    }
+    if (__activeSockets.size > 0) {
+      for (const ws of Array.from(__activeSockets)) ws._poll();
     }
   };
 
@@ -1456,5 +2055,24 @@
     MessageEvent,
     customElements,
     postMessage,
+    indexedDB,
+    IDBKeyRange,
+    caches,
+    BroadcastChannel,
+    WebSocket,
+    EventSource,
+    PerformanceObserver,
+    visualViewport: {
+      width: __env.width,
+      height: __env.height,
+      offsetLeft: 0,
+      offsetTop: 0,
+      pageLeft: 0,
+      pageTop: 0,
+      scale: 1,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    getSelection: () => ({ rangeCount: 0, anchorNode: null, focusNode: null, toString: () => "", removeAllRanges() {}, addRange() {} }),
   });
 })();

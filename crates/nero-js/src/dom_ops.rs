@@ -3,9 +3,9 @@ use nero_core::{intern_lower, sym, BrowserProfile};
 use nero_dom::{Document, NodeId, NodeKind};
 use nero_layout::LayoutTree;
 use nero_style::{matches_selector, query_selector, query_selector_all, StyleEngine, StyleTree, Stylesheet};
+use ring::{aead, digest as ring_digest, hmac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -48,9 +48,29 @@ pub struct JsNetResponse {
     pub body: Vec<u8>,
 }
 
-/// Host network bridge invoked when page JS calls `fetch()` or `XMLHttpRequest`.
+/// Host network bridge invoked when page JS calls `fetch()`, `XMLHttpRequest`, or `WebSocket`.
 pub trait JsNetHandler: Send + Sync {
     fn fetch(&self, req: JsNetRequest) -> std::result::Result<JsNetResponse, String>;
+
+    fn ws_open(&self, _url: &str) -> std::result::Result<u64, String> {
+        Err("WebSocket handler not configured".into())
+    }
+
+    fn ws_send(&self, _id: u64, _data: &str, _is_binary: bool) -> std::result::Result<(), String> {
+        Err("WebSocket handler not configured".into())
+    }
+
+    fn ws_poll(&self, _id: u64) -> JsonValue {
+        json!({
+            "ready_state": 3,
+            "messages": [],
+            "close_code": 1006,
+            "close_reason": "unavailable",
+            "error": "WebSocket handler not configured"
+        })
+    }
+
+    fn ws_close(&self, _id: u64) {}
 }
 
 /// Pending DOM mutation recorded for `MutationObserver` delivery.
@@ -100,6 +120,10 @@ pub struct HostBridge {
     pub cached_styles: Option<StyleTree>,
     pub cached_layout: Option<LayoutTree>,
     pub binding_events: Vec<(String, String)>,
+    pub idb_store: HashMap<String, JsonValue>,
+    pub idb_dirty: bool,
+    pub cache_store: HashMap<String, JsonValue>,
+    pub cache_dirty: bool,
 }
 
 impl HostBridge {
@@ -359,16 +383,198 @@ impl HostBridge {
                     .and_then(|v| v.as_str())
                     .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
                     .unwrap_or_default();
-                let digest: Option<Vec<u8>> = match algo.as_str() {
-                    "SHA-256" | "SHA256" => Some(Sha256::digest(&bytes).to_vec()),
-                    "SHA-384" | "SHA384" => Some(Sha384::digest(&bytes).to_vec()),
-                    "SHA-512" | "SHA512" => Some(Sha512::digest(&bytes).to_vec()),
+                let alg_ref = match algo.as_str() {
+                    "SHA-1" | "SHA1" => Some(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY),
+                    "SHA-256" | "SHA256" => Some(&ring_digest::SHA256),
+                    "SHA-384" | "SHA384" => Some(&ring_digest::SHA384),
+                    "SHA-512" | "SHA512" => Some(&ring_digest::SHA512),
                     _ => None,
                 };
-                match digest {
-                    Some(d) => json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(d) }),
+                match alg_ref {
+                    Some(a) => {
+                        let d = ring_digest::digest(a, &bytes);
+                        json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(d.as_ref()) })
+                    }
                     None => json!({ "ok": false, "error": format!("unsupported digest algorithm: {algo}") }),
                 }
+            }
+            "cryptoHmac" => {
+                let op_name = s("op");
+                let hash_name = s("hash").to_ascii_uppercase().replace('_', "-");
+                let key_bytes = args
+                    .get("keyB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let data_bytes = args
+                    .get("dataB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let alg = match hash_name.as_str() {
+                    "SHA-1" | "SHA1" => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                    "SHA-384" | "SHA384" => hmac::HMAC_SHA384,
+                    "SHA-512" | "SHA512" => hmac::HMAC_SHA512,
+                    _ => hmac::HMAC_SHA256,
+                };
+                let key = hmac::Key::new(alg, &key_bytes);
+                if op_name == "verify" {
+                    let sig = args
+                        .get("sigB64")
+                        .and_then(|v| v.as_str())
+                        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                        .unwrap_or_default();
+                    json!({ "ok": true, "valid": hmac::verify(&key, &data_bytes, &sig).is_ok() })
+                } else {
+                    let sig = hmac::sign(&key, &data_bytes);
+                    json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()) })
+                }
+            }
+            "cryptoAesGcm" => {
+                let op_name = s("op");
+                let key_bytes = args
+                    .get("keyB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let iv_bytes = args
+                    .get("ivB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let aad_bytes = args
+                    .get("aadB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let mut data = args
+                    .get("dataB64")
+                    .and_then(|v| v.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let alg = match key_bytes.len() {
+                    16 => &aead::AES_128_GCM,
+                    32 => &aead::AES_256_GCM,
+                    n => return json!({ "ok": false, "error": format!("invalid AES-GCM key length: {n}") }),
+                };
+                if iv_bytes.len() != 12 {
+                    return json!({ "ok": false, "error": "AES-GCM requires a 12-byte IV" });
+                }
+                let Ok(unbound) = aead::UnboundKey::new(alg, &key_bytes) else {
+                    return json!({ "ok": false, "error": "failed to construct AES-GCM key" });
+                };
+                let key = aead::LessSafeKey::new(unbound);
+                let Ok(nonce) = aead::Nonce::try_assume_unique_for_key(&iv_bytes) else {
+                    return json!({ "ok": false, "error": "invalid AES-GCM nonce" });
+                };
+                let aad = aead::Aad::from(aad_bytes.as_slice());
+                if op_name == "decrypt" {
+                    match key.open_in_place(nonce, aad, &mut data) {
+                        Ok(pt) => json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(pt) }),
+                        Err(_) => json!({ "ok": false, "error": "AES-GCM authentication failed" }),
+                    }
+                } else {
+                    match key.seal_in_place_append_tag(nonce, aad, &mut data) {
+                        Ok(()) => json!({ "ok": true, "b64": base64::engine::general_purpose::STANDARD.encode(&data) }),
+                        Err(_) => json!({ "ok": false, "error": "AES-GCM encryption failed" }),
+                    }
+                }
+            }
+            "idbList" => {
+                let names: Vec<JsonValue> = self
+                    .idb_store
+                    .iter()
+                    .map(|(k, v)| {
+                        let ver = v.get("version").and_then(|x| x.as_u64()).unwrap_or(1);
+                        json!({ "name": k, "version": ver })
+                    })
+                    .collect();
+                json!(names)
+            }
+            "idbLoad" => self
+                .idb_store
+                .get(s("name"))
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+            "idbSave" => {
+                let name = s("name").to_string();
+                if let Some(data) = args.get("data").cloned() {
+                    self.idb_store.insert(name, data);
+                    self.idb_dirty = true;
+                }
+                json!(true)
+            }
+            "idbDelete" => {
+                let removed = self.idb_store.remove(s("name")).is_some();
+                if removed {
+                    self.idb_dirty = true;
+                }
+                json!(removed)
+            }
+            "cacheKeys" => {
+                let keys: Vec<&String> = self.cache_store.keys().collect();
+                json!(keys)
+            }
+            "cacheLoad" => self
+                .cache_store
+                .get(s("name"))
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+            "cacheSave" => {
+                let name = s("name").to_string();
+                if let Some(data) = args.get("data").cloned() {
+                    self.cache_store.insert(name, data);
+                    self.cache_dirty = true;
+                }
+                json!(true)
+            }
+            "cacheDelete" => {
+                let removed = self.cache_store.remove(s("name")).is_some();
+                if removed {
+                    self.cache_dirty = true;
+                }
+                json!(removed)
+            }
+            "wsOpen" => {
+                let Some(handler) = self.net_handler.clone() else {
+                    return json!({ "ok": false, "error": "network handler not configured" });
+                };
+                let raw_url = s("url");
+                let resolved = Url::parse(&self.url)
+                    .ok()
+                    .and_then(|b| b.join(raw_url).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| raw_url.to_string());
+                match handler.ws_open(&resolved) {
+                    Ok(id) => json!({ "ok": true, "id": id, "url": resolved }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "wsSend" => {
+                let Some(handler) = self.net_handler.clone() else {
+                    return json!({ "ok": false, "error": "network handler not configured" });
+                };
+                let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let data = s("data");
+                let is_bin = args.get("isBinary").and_then(|v| v.as_bool()).unwrap_or(false);
+                match handler.ws_send(id, data, is_bin) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "wsPoll" => {
+                let Some(handler) = self.net_handler.clone() else {
+                    return json!({ "ready_state": 3, "messages": [], "close_code": 1006, "close_reason": "", "error": null });
+                };
+                let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                handler.ws_poll(id)
+            }
+            "wsClose" => {
+                if let Some(handler) = self.net_handler.clone() {
+                    let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    handler.ws_close(id);
+                }
+                json!(true)
             }
             "bindingCall" => {
                 let name = s("name").to_string();

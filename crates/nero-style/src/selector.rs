@@ -37,11 +37,18 @@ pub enum Combinator {
     GeneralSibling,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompoundSelector {
     pub tag: Option<Sym>,
     pub universal: bool,
     pub simple: Vec<SimpleSelector>,
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +267,11 @@ fn parse_compound(input: &str, start: usize) -> Result<(CompoundSelector, usize)
                 };
 
                 if is_pseudo_elem || matches!(name.as_str(), "before" | "after" | "placeholder") {
-                    // Pseudo-elements don't match DOM elements directly; ignore cleanly
+                    if name == "before" {
+                        comp.pseudo_element = Some(PseudoElement::Before);
+                    } else if name == "after" {
+                        comp.pseudo_element = Some(PseudoElement::After);
+                    }
                     continue;
                 }
 

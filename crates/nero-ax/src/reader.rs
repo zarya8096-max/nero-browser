@@ -615,7 +615,16 @@ fn extract_content_recursive(
                     md.push('\n');
                 }
                 sym::TABLE => {
-                    render_article_table(doc, id, md, plain, cur_sec_buf);
+                    if is_layout_table(doc, id) {
+                        for c in doc.children(id) {
+                            extract_content_recursive(
+                                doc, c, base, md, plain, sections, cur_heading, cur_sec_buf,
+                                code_blocks, quotes, images, depth + 1,
+                            );
+                        }
+                    } else {
+                        render_article_table(doc, id, md, plain, cur_sec_buf);
+                    }
                 }
                 sym::STRONG | sym::B => {
                     let t = clean_inline_text(doc, id);
@@ -736,6 +745,32 @@ fn extract_content_recursive(
         }
         _ => {}
     }
+}
+
+fn is_layout_table(doc: &Document, table_id: NodeId) -> bool {
+    let mut has_th = false;
+    let mut has_nested_table = false;
+    let mut cell_chars_max = 0usize;
+    for d in doc.descendants(table_id) {
+        if d == table_id {
+            continue;
+        }
+        let t = doc.node(d).tag;
+        if t == sym::TABLE {
+            has_nested_table = true;
+            break;
+        }
+        if t == sym::TH {
+            has_th = true;
+        }
+        if t == sym::TD {
+            let len = clean_inline_text(doc, d).len();
+            if len > cell_chars_max {
+                cell_chars_max = len;
+            }
+        }
+    }
+    has_nested_table || (!has_th && cell_chars_max > 400)
 }
 
 fn render_article_table(
@@ -920,5 +955,23 @@ mod tests {
         assert_eq!(art.images[0].src, "https://news.nero.local/img/bench.png");
         assert_eq!(art.images[0].caption.as_deref(), Some("10,000 tabs under 100 MB"));
         assert!(art.word_count >= 35);
+    }
+
+    #[test]
+    fn unwraps_nested_layout_tables_instead_of_flattening() {
+        let html = r#"<!DOCTYPE html><html><body>
+          <table id="outer">
+            <tr><td><table><tr><td>1. <a href="https://example.org/a">Story One</a></td></tr>
+            <tr><td>2. <a href="https://example.org/b">Story Two</a></td></tr></table></td></tr>
+          </table>
+        </body></html>"#;
+        let doc = parse_html(html);
+        let art = extract_article(&doc, "https://news.example/");
+        assert!(art.plain_text.contains("Story One"));
+        assert!(art.plain_text.contains("Story Two"));
+        assert!(art
+            .markdown
+            .lines()
+            .any(|l| l.contains("Story One") && !l.contains("Story Two")));
     }
 }

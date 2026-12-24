@@ -32,6 +32,8 @@ pub struct JsSessionDelta {
     pub history_urls: Vec<String>,
     pub history_index: usize,
     pub bindings: Vec<(String, String)>,
+    pub idb_data: Option<HashMap<String, serde_json::Value>>,
+    pub cache_data: Option<HashMap<String, serde_json::Value>>,
 }
 
 pub struct LiveJsInit {
@@ -40,6 +42,8 @@ pub struct LiveJsInit {
     pub profile: BrowserProfile,
     pub local_storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
+    pub idb_store: HashMap<String, serde_json::Value>,
+    pub cache_store: HashMap<String, serde_json::Value>,
     pub cookies_header: String,
     pub external_sheets: Vec<Arc<Stylesheet>>,
     pub net_handler: Option<Arc<dyn JsNetHandler>>,
@@ -161,6 +165,10 @@ impl LiveJsSession {
                     cached_styles: None,
                     cached_layout: None,
                     binding_events: Vec::new(),
+                    idb_store: init.idb_store,
+                    idb_dirty: false,
+                    cache_store: init.cache_store,
+                    cache_dirty: false,
                 }));
                 let base_url = Arc::new(Mutex::new(init.url));
                 rt.set_loader(
@@ -468,6 +476,18 @@ fn take_delta(bridge: &Rc<RefCell<HostBridge>>) -> JsSessionDelta {
     } else {
         (None, None)
     };
+    let idb_data = if b.idb_dirty {
+        b.idb_dirty = false;
+        Some(b.idb_store.clone())
+    } else {
+        None
+    };
+    let cache_data = if b.cache_dirty {
+        b.cache_dirty = false;
+        Some(b.cache_store.clone())
+    } else {
+        None
+    };
     JsSessionDelta {
         doc,
         url: b.url.clone(),
@@ -482,6 +502,8 @@ fn take_delta(bridge: &Rc<RefCell<HostBridge>>) -> JsSessionDelta {
         history_urls: b.history_urls.clone(),
         history_index: b.history_index,
         bindings: std::mem::take(&mut b.binding_events),
+        idb_data,
+        cache_data,
     }
 }
 
@@ -505,6 +527,8 @@ mod tests {
             profile: BrowserProfile::default(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
+            idb_store: HashMap::new(),
+            cache_store: HashMap::new(),
             cookies_header: String::new(),
             external_sheets: Vec::new(),
             net_handler: None,

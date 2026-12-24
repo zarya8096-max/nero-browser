@@ -7,6 +7,7 @@ pub mod profile_store;
 pub mod proxy;
 pub mod search;
 pub mod ssrf;
+pub mod ws;
 
 pub use charset::decode_response_text;
 
@@ -27,3 +28,4 @@ pub use profile_store::{encode_multipart_form, PersistedProfile, ProfileStore};
 pub use proxy::{ProxyConfig, ProxyScheme};
 pub use search::{search_web, WebSearchResult};
 pub use ssrf::{is_public_ip, resolve_and_validate, SecurityPolicy};
+pub use ws::{WsHub, WsIncoming, WsPollState};

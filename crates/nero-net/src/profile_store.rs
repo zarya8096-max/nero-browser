@@ -13,6 +13,10 @@ pub struct PersistedProfile {
     #[serde(default)]
     pub local_storage: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
+    pub indexed_db: HashMap<String, HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub cache_storage: HashMap<String, HashMap<String, serde_json::Value>>,
+    #[serde(default)]
     pub history: Vec<String>,
 }
 
@@ -41,6 +45,14 @@ impl ProfileStore {
         self.dir.join("history.json")
     }
 
+    fn idb_path(&self) -> PathBuf {
+        self.dir.join("indexed_db.json")
+    }
+
+    fn caches_path(&self) -> PathBuf {
+        self.dir.join("cache_storage.json")
+    }
+
     pub fn load(&self) -> Result<PersistedProfile> {
         let mut prof = PersistedProfile::default();
         if let Ok(raw) = std::fs::read_to_string(self.cookies_path()) {
@@ -51,6 +63,20 @@ impl ProfileStore {
         if let Ok(raw) = std::fs::read_to_string(self.storage_path()) {
             if let Ok(v) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&raw) {
                 prof.local_storage = v;
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(self.idb_path()) {
+            if let Ok(v) =
+                serde_json::from_str::<HashMap<String, HashMap<String, serde_json::Value>>>(&raw)
+            {
+                prof.indexed_db = v;
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(self.caches_path()) {
+            if let Ok(v) =
+                serde_json::from_str::<HashMap<String, HashMap<String, serde_json::Value>>>(&raw)
+            {
+                prof.cache_storage = v;
             }
         }
         if let Ok(raw) = std::fs::read_to_string(self.history_path()) {
@@ -65,6 +91,8 @@ impl ProfileStore {
         std::fs::create_dir_all(&self.dir).map_err(NeroError::Io)?;
         atomic_write_json(&self.cookies_path(), &prof.cookies)?;
         atomic_write_json(&self.storage_path(), &prof.local_storage)?;
+        atomic_write_json(&self.idb_path(), &prof.indexed_db)?;
+        atomic_write_json(&self.caches_path(), &prof.cache_storage)?;
         atomic_write_json(&self.history_path(), &prof.history)?;
         Ok(())
     }

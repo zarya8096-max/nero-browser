@@ -1,5 +1,7 @@
 use crate::css::{parse_inline_style, Declaration, StyleRule, Stylesheet};
-use crate::selector::{matches_complex, ComplexSelector, SimpleSelector, Specificity};
+use crate::selector::{
+    matches_complex, ComplexSelector, PseudoElement, SimpleSelector, Specificity,
+};
 use nero_core::{sym, Sym, Viewport};
 use nero_dom::{Document, NodeFlags, NodeId, NodeKind};
 use parking_lot::RwLock;
@@ -176,6 +178,12 @@ pub struct ComputedStyle {
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_column_span: u16,
     pub grid_column_start: Option<u16>,
+    pub grid_row_span: u16,
+    pub grid_template_areas: Vec<Vec<String>>,
+    pub grid_area: Option<String>,
+    pub aspect_ratio: Option<f32>,
+    pub content: Option<String>,
+    pub overflow: Cow<'static, str>,
     pub font_size: f32,
     pub font_weight: u16,
     pub font_family: Cow<'static, str>,
@@ -241,6 +249,12 @@ impl Default for ComputedStyle {
             grid_template_columns: Vec::new(),
             grid_column_span: 1,
             grid_column_start: None,
+            grid_row_span: 1,
+            grid_template_areas: Vec::new(),
+            grid_area: None,
+            aspect_ratio: None,
+            content: None,
+            overflow: Cow::Borrowed("visible"),
             font_size: 16.0,
             font_weight: 400,
             font_family: Cow::Borrowed("sans-serif"),
@@ -324,10 +338,16 @@ impl ComputedStyle {
                 "text-decoration".into(),
                 if self.text_decoration_underline { "underline" } else { "none" }.into(),
             ),
-            ("overflow".into(), if self.overflow_hidden { "hidden" } else { "visible" }.into()),
+            ("overflow".into(), self.overflow.to_string()),
             ("z-index".into(), format!("{}", self.z_index)),
             ("cursor".into(), self.cursor.to_string()),
         ];
+        if let Some(ar) = self.aspect_ratio {
+            out.push(("aspect-ratio".into(), format!("{ar}")));
+        }
+        if let Some(ref c) = self.content {
+            out.push(("content".into(), format!("\"{c}\"")));
+        }
         if let Some(w) = self.width {
             out.push(("width".into(), format!("{w}px")));
         }
@@ -396,6 +416,8 @@ impl SharedStylesheetCache {
 
 pub struct StyleTree {
     styles: HashMap<NodeId, ComputedStyle>,
+    pseudo_before: HashMap<NodeId, ComputedStyle>,
+    pseudo_after: HashMap<NodeId, ComputedStyle>,
 }
 
 impl StyleTree {
@@ -403,8 +425,16 @@ impl StyleTree {
         self.styles.get(&id)
     }
 
+    pub fn before(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.pseudo_before.get(&id)
+    }
+
+    pub fn after(&self, id: NodeId) -> Option<&ComputedStyle> {
+        self.pseudo_after.get(&id)
+    }
+
     pub fn memory_bytes(&self) -> usize {
-        self.styles.capacity()
+        (self.styles.capacity() + self.pseudo_before.capacity() + self.pseudo_after.capacity())
             * (std::mem::size_of::<NodeId>() + std::mem::size_of::<ComputedStyle>() + 16)
     }
 }
@@ -421,6 +451,8 @@ struct RuleIndex<'a> {
     by_class: HashMap<&'a str, Vec<IndexedSelector<'a>>>,
     by_tag: HashMap<Sym, Vec<IndexedSelector<'a>>>,
     universal: Vec<IndexedSelector<'a>>,
+    before_entries: Vec<IndexedSelector<'a>>,
+    after_entries: Vec<IndexedSelector<'a>>,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -430,6 +462,8 @@ impl<'a> RuleIndex<'a> {
             by_class: HashMap::new(),
             by_tag: HashMap::new(),
             universal: Vec::new(),
+            before_entries: Vec::new(),
+            after_entries: Vec::new(),
         };
         let mut rule_order = 0usize;
         for sheet in sheets {
@@ -452,6 +486,19 @@ impl<'a> RuleIndex<'a> {
             selector: sel,
             declarations: &rule.declarations,
         };
+        if let Some((rightmost, _)) = sel.parts.first() {
+            match rightmost.pseudo_element {
+                Some(PseudoElement::Before) => {
+                    self.before_entries.push(entry);
+                    return;
+                }
+                Some(PseudoElement::After) => {
+                    self.after_entries.push(entry);
+                    return;
+                }
+                None => {}
+            }
+        }
         let Some((rightmost, _)) = sel.parts.first() else {
             self.universal.push(entry);
             return;
@@ -541,6 +588,8 @@ impl StyleEngine {
 
         let rule_index = RuleIndex::build(&sheets, viewport);
         let mut styles = HashMap::with_capacity(doc.node_count() / 3);
+        let mut pseudo_before = HashMap::new();
+        let mut pseudo_after = HashMap::new();
         let mut matched_buf = Vec::with_capacity(32);
         Self::compute_recursive(
             doc,
@@ -550,10 +599,18 @@ impl StyleEngine {
             viewport,
             &mut matched_buf,
             &mut styles,
+            &mut pseudo_before,
+            &mut pseudo_after,
             0,
         );
         styles.shrink_to_fit();
-        StyleTree { styles }
+        pseudo_before.shrink_to_fit();
+        pseudo_after.shrink_to_fit();
+        StyleTree {
+            styles,
+            pseudo_before,
+            pseudo_after,
+        }
     }
 
     /// Returns matched author CSS rules for CDP `CSS.getMatchedStylesForNode`.
@@ -602,6 +659,8 @@ impl StyleEngine {
         viewport: Viewport,
         matched: &mut Vec<(Specificity, usize, usize, &'a Declaration)>,
         out: &mut HashMap<NodeId, ComputedStyle>,
+        pseudo_before: &mut HashMap<NodeId, ComputedStyle>,
+        pseudo_after: &mut HashMap<NodeId, ComputedStyle>,
         depth: usize,
     ) {
         if depth > 128 {
@@ -620,6 +679,8 @@ impl StyleEngine {
                         viewport,
                         matched,
                         out,
+                        pseudo_before,
+                        pseudo_after,
                         depth + 1,
                     );
                 }
@@ -670,6 +731,16 @@ impl StyleEngine {
         }
 
         if st.display != Display::None {
+            if !rule_index.before_entries.is_empty() {
+                if let Some(pst) = compute_pseudo_style(doc, id, &st, &rule_index.before_entries, viewport) {
+                    pseudo_before.insert(id, pst);
+                }
+            }
+            if !rule_index.after_entries.is_empty() {
+                if let Some(pst) = compute_pseudo_style(doc, id, &st, &rule_index.after_entries, viewport) {
+                    pseudo_after.insert(id, pst);
+                }
+            }
             for child in doc.children(id) {
                 Self::compute_recursive(
                     doc,
@@ -679,6 +750,8 @@ impl StyleEngine {
                     viewport,
                     matched,
                     out,
+                    pseudo_before,
+                    pseudo_after,
                     depth + 1,
                 );
             }
@@ -686,6 +759,45 @@ impl StyleEngine {
 
         out.insert(id, st);
     }
+}
+
+fn compute_pseudo_style(
+    doc: &Document,
+    id: NodeId,
+    parent: &ComputedStyle,
+    entries: &[IndexedSelector<'_>],
+    viewport: Viewport,
+) -> Option<ComputedStyle> {
+    let mut hits: Vec<(Specificity, usize, usize, &Declaration)> = Vec::new();
+    for cand in entries {
+        if matches_complex(doc, id, cand.selector) {
+            let spec = cand.selector.specificity;
+            for (d_idx, decl) in cand.declarations.iter().enumerate() {
+                hits.push((spec, cand.rule_order, d_idx, decl));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by_key(|(spec, r_ord, d_ord, d)| (d.important, *spec, *r_ord, *d_ord));
+    let mut st = ComputedStyle {
+        color: parent.color,
+        font_size: parent.font_size,
+        font_weight: parent.font_weight,
+        font_family: parent.font_family.clone(),
+        line_height: parent.line_height,
+        custom_props: parent.custom_props.clone(),
+        ..ComputedStyle::default()
+    };
+    for (_, _, _, decl) in &hits {
+        apply_declaration_with_doc(&mut st, decl, viewport, Some((doc, id)));
+    }
+    let content = st.content.as_deref()?;
+    if content.is_empty() || content == "none" || content == "normal" {
+        return None;
+    }
+    Some(st)
 }
 
 fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) -> ComputedStyle {
@@ -840,6 +952,15 @@ fn default_ua_style(doc: &Document, id: NodeId, parent: Option<&ComputedStyle>) 
 }
 
 fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
+    apply_declaration_with_doc(st, decl, vp, None);
+}
+
+fn apply_declaration_with_doc(
+    st: &mut ComputedStyle,
+    decl: &Declaration,
+    vp: Viewport,
+    owner: Option<(&Document, NodeId)>,
+) {
     if decl.property.starts_with("--") {
         let arc_map = st
             .custom_props
@@ -991,6 +1112,79 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
                 }
             } else if let Ok(sv) = v.parse::<u16>() {
                 st.grid_column_start = Some(sv);
+            }
+        }
+        "grid-row" => {
+            if let Some(idx) = v.find("span") {
+                if let Some(n) = v[idx + 4..]
+                    .trim()
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<u16>().ok())
+                {
+                    st.grid_row_span = n.clamp(1, 24);
+                }
+            }
+        }
+        "grid-template-areas" => {
+            let mut rows = Vec::new();
+            let mut cur = resolved.trim();
+            while let Some(q1) = cur.find(['"', '\'']) {
+                let qch = cur.as_bytes()[q1] as char;
+                let rest = &cur[q1 + 1..];
+                if let Some(q2) = rest.find(qch) {
+                    let row: Vec<String> = rest[..q2]
+                        .split_ascii_whitespace()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    if !row.is_empty() {
+                        rows.push(row);
+                    }
+                    cur = &rest[q2 + 1..];
+                } else {
+                    break;
+                }
+            }
+            if !rows.is_empty() {
+                st.grid_template_areas = rows;
+            }
+        }
+        "grid-area" => {
+            if !v.contains('/') && !v.contains(' ') && v != "auto" {
+                st.grid_area = Some(v.clone());
+            }
+        }
+        "aspect-ratio" => {
+            if v == "auto" {
+                st.aspect_ratio = None;
+            } else if let Some((a, b)) = v.split_once('/') {
+                if let (Ok(num), Ok(den)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                    if num > 0.0 && den > 0.0 {
+                        st.aspect_ratio = Some(num / den);
+                    }
+                }
+            } else if let Ok(r) = v.parse::<f32>() {
+                if r > 0.0 {
+                    st.aspect_ratio = Some(r);
+                }
+            }
+        }
+        "content" => {
+            let raw = resolved.trim();
+            if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("normal") {
+                st.content = None;
+            } else if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+            {
+                st.content = Some(raw[1..raw.len() - 1].to_string());
+            } else if let Some(inner) = raw
+                .strip_prefix("attr(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let attr_name = inner.trim();
+                if let Some((doc, id)) = owner {
+                    st.content = doc.get_attr_str(id, attr_name).map(|x| x.to_string());
+                }
             }
         }
         "font-size" => {
@@ -1305,6 +1499,14 @@ fn apply_declaration(st: &mut ComputedStyle, decl: &Declaration, vp: Viewport) {
         }
         "overflow" | "overflow-x" | "overflow-y" => {
             st.overflow_hidden = v.contains("hidden") || v.contains("clip");
+            st.overflow = match v.as_str() {
+                "hidden" => Cow::Borrowed("hidden"),
+                "clip" => Cow::Borrowed("clip"),
+                "scroll" => Cow::Borrowed("scroll"),
+                "auto" => Cow::Borrowed("auto"),
+                "visible" => Cow::Borrowed("visible"),
+                _ => Cow::Owned(v),
+            };
         }
         "clip"
             if v.contains("rect(0")
@@ -1815,5 +2017,40 @@ mod tests {
         let st_dark = StyleEngine::compute(&doc, &[], vp_dark);
         let bd = st_dark.get(box_id).unwrap();
         assert_eq!(bd.color, Color { r: 0xfa, g: 0xfa, b: 0xfa, a: 255 });
+    }
+
+    #[test]
+    fn pseudo_elements_keyframes_aspect_ratio_and_grid_areas() {
+        let css = r#"
+          @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+          .badge::before { content: "NEW: "; color: #ff0000; }
+          .badge::after { content: attr(data-tag); }
+          .video { width: 320px; aspect-ratio: 16 / 9; overflow: hidden; }
+          .shell { display: grid; grid-template-areas: "hdr hdr" "nav main"; }
+          .hdr { grid-area: hdr; }
+        "#;
+        let sheet = Arc::new(Stylesheet::parse(css));
+        assert!(sheet.keyframes.contains_key("fadeIn"));
+        assert_eq!(sheet.keyframes["fadeIn"].len(), 2);
+
+        let doc = parse_html(
+            r#"<html><body>
+              <span id="bg" class="badge" data-tag="!">Item</span>
+              <div id="vid" class="video"></div>
+              <div id="sh" class="shell"><header id="h" class="hdr">Top</header></div>
+            </body></html>"#,
+        );
+        let st = StyleEngine::compute(&doc, &[sheet], Viewport::default());
+        let bg = doc.get_element_by_id("bg").unwrap();
+        assert_eq!(st.before(bg).unwrap().content.as_deref(), Some("NEW: "));
+        assert_eq!(st.after(bg).unwrap().content.as_deref(), Some("!"));
+        let vid = st.get(doc.get_element_by_id("vid").unwrap()).unwrap();
+        assert!((vid.aspect_ratio.unwrap() - (16.0 / 9.0)).abs() < 0.01);
+        assert_eq!(vid.overflow.as_ref(), "hidden");
+        let sh = st.get(doc.get_element_by_id("sh").unwrap()).unwrap();
+        assert_eq!(sh.grid_template_areas.len(), 2);
+        assert_eq!(sh.grid_template_areas[0], vec!["hdr", "hdr"]);
+        let h = st.get(doc.get_element_by_id("h").unwrap()).unwrap();
+        assert_eq!(h.grid_area.as_deref(), Some("hdr"));
     }
 }

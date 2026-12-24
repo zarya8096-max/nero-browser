@@ -20,7 +20,7 @@ use nero_layout::BoxModel;
 use nero_net::{
     fetch_image_for_view, search_web, search_web_images, BoundedImageCache, Cookie, CookieJar,
     FetchRequest, HttpClient, ImageSearchResult, NetworkEntry, PersistedProfile, ProfileStore,
-    ProxyConfig, ResourceRule, ResourceType, SecurityPolicy, ViewedImage, WebSearchResult,
+    ProxyConfig, ResourceRule, ResourceType, SecurityPolicy, ViewedImage, WebSearchResult, WsHub,
 };
 use nero_style::{query_selector, query_selector_all, SharedStylesheetCache, Stylesheet};
 use parking_lot::{Mutex, RwLock};
@@ -105,6 +105,8 @@ pub struct BrowserContext {
     pub id: String,
     pub cookies: Arc<CookieJar>,
     pub origin_storage: RwLock<HashMap<String, HashMap<String, String>>>,
+    pub origin_idb: RwLock<HashMap<String, HashMap<String, serde_json::Value>>>,
+    pub origin_caches: RwLock<HashMap<String, HashMap<String, serde_json::Value>>>,
     pub profile: RwLock<BrowserProfile>,
     pub extra_headers: RwLock<Vec<(String, String)>>,
 }
@@ -115,6 +117,8 @@ impl BrowserContext {
             id,
             cookies: Arc::new(CookieJar::new()),
             origin_storage: RwLock::new(HashMap::new()),
+            origin_idb: RwLock::new(HashMap::new()),
+            origin_caches: RwLock::new(HashMap::new()),
             profile: RwLock::new(profile),
             extra_headers: RwLock::new(Vec::new()),
         }
@@ -141,6 +145,50 @@ impl BrowserContext {
             self.origin_storage.write().insert(origin.to_string(), data);
         }
     }
+
+    pub fn get_origin_idb(&self, origin: &str) -> HashMap<String, serde_json::Value> {
+        if origin.is_empty() {
+            return HashMap::new();
+        }
+        self.origin_idb
+            .read()
+            .get(origin)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_origin_idb(&self, origin: &str, data: HashMap<String, serde_json::Value>) {
+        if origin.is_empty() {
+            return;
+        }
+        if data.is_empty() {
+            self.origin_idb.write().remove(origin);
+        } else {
+            self.origin_idb.write().insert(origin.to_string(), data);
+        }
+    }
+
+    pub fn get_origin_caches(&self, origin: &str) -> HashMap<String, serde_json::Value> {
+        if origin.is_empty() {
+            return HashMap::new();
+        }
+        self.origin_caches
+            .read()
+            .get(origin)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_origin_caches(&self, origin: &str, data: HashMap<String, serde_json::Value>) {
+        if origin.is_empty() {
+            return;
+        }
+        if data.is_empty() {
+            self.origin_caches.write().remove(origin);
+        } else {
+            self.origin_caches.write().insert(origin.to_string(), data);
+        }
+    }
 }
 
 /// Hyper-dense multi-thousand-tab Browser Fleet Manager with automatic 3-tier memory lifecycle
@@ -148,6 +196,7 @@ impl BrowserContext {
 pub struct BrowserFleet {
     pub config: RwLock<FleetConfig>,
     pub http: Arc<HttpClient>,
+    pub ws_hub: Arc<WsHub>,
     pub image_cache: Arc<BoundedImageCache>,
     pub bridge: Option<Arc<ChromiumBridge>>,
     pub events: broadcast::Sender<BrowserEvent>,
@@ -168,6 +217,8 @@ impl BrowserFleet {
             if let Ok(loaded) = ProfileStore::new(dir).load() {
                 default_ctx.cookies.import_all(loaded.cookies);
                 *default_ctx.origin_storage.write() = loaded.local_storage;
+                *default_ctx.origin_idb.write() = loaded.indexed_db;
+                *default_ctx.origin_caches.write() = loaded.cache_storage;
             }
         }
         let mut contexts = HashMap::new();
@@ -192,6 +243,7 @@ impl BrowserFleet {
         Arc::new(Self {
             config: RwLock::new(config),
             http,
+            ws_hub: Arc::new(WsHub::new()),
             image_cache: Arc::new(BoundedImageCache::default()),
             bridge,
             events,
@@ -736,6 +788,8 @@ impl BrowserFleet {
             let handler = Arc::new(FleetJsNetHandler {
                 handle: tokio::runtime::Handle::current(),
                 http: Arc::clone(&self.http),
+                ws_hub: Arc::clone(&self.ws_hub),
+                security_policy: cfg.security_policy.clone(),
                 profile: profile.clone(),
                 cookies: Arc::clone(&ctx.cookies),
                 extra_headers: headers.clone(),
@@ -755,6 +809,8 @@ impl BrowserFleet {
                 let url_clone = final_url.clone();
                 let ls_clone = ls.clone();
                 let ss_clone = ss.clone();
+                let idb_init = ctx.get_origin_idb(&origin_key);
+                let cache_init = ctx.get_origin_caches(&origin_key);
                 let run_res = tokio::task::spawn_blocking(move || {
                     let sess = LiveJsSession::spawn(LiveJsInit {
                         doc: doc_clone,
@@ -762,6 +818,8 @@ impl BrowserFleet {
                         profile: prof_for_js,
                         local_storage: ls_clone,
                         session_storage: ss_clone,
+                        idb_store: idb_init,
+                        cache_store: cache_init,
                         cookies_header: cookies_hdr,
                         external_sheets: sheets_for_js,
                         net_handler: Some(handler.clone()),
@@ -796,6 +854,12 @@ impl BrowserFleet {
                         }
                         if let Some(nss) = delta.session_storage {
                             ss = nss;
+                        }
+                        if let Some(idb) = delta.idb_data {
+                            ctx.set_origin_idb(&origin_of(&final_url), idb);
+                        }
+                        if let Some(cs) = delta.cache_data {
+                            ctx.set_origin_caches(&origin_of(&final_url), cs);
                         }
                         js_set_cookies = delta.set_cookies;
                         updated_sx = delta.scroll_x;
@@ -1418,6 +1482,8 @@ impl BrowserFleet {
         let handler = Arc::new(FleetJsNetHandler {
             handle: tokio::runtime::Handle::current(),
             http: Arc::clone(&self.http),
+            ws_hub: Arc::clone(&self.ws_hub),
+            security_policy: self.config.read().security_policy.clone(),
             profile: profile.clone(),
             cookies: Arc::clone(&ctx.cookies),
             extra_headers: headers,
@@ -1448,7 +1514,7 @@ impl BrowserFleet {
             .await
             .map_err(|e| NeroError::JavaScript(format!("js live eval join error: {e}")))?;
 
-            if let Some(Ok((obj, exc, delta))) = run_live {
+            if let Some(Ok((obj, exc, mut delta))) = run_live {
                 let seq = self.tick_seq();
                 let recorded = std::mem::take(&mut *net_log_buf.lock());
                 let console_out = delta.console.clone();
@@ -1456,6 +1522,8 @@ impl BrowserFleet {
                 let nav_out = delta.navigated_to.clone();
                 let origin_after = origin_of(&delta.url);
                 let ls_snapshot = delta.local_storage.clone();
+                let idb_snap = delta.idb_data.take();
+                let cache_snap = delta.cache_data.take();
                 let bindings = {
                     let mut t = tab_arc.lock();
                     t.last_touched_seq = seq;
@@ -1469,6 +1537,12 @@ impl BrowserFleet {
                 };
                 if let Some(ls) = ls_snapshot {
                     ctx.set_origin_storage(&origin_after, ls);
+                }
+                if let Some(idb) = idb_snap {
+                    ctx.set_origin_idb(&origin_after, idb);
+                }
+                if let Some(cs) = cache_snap {
+                    ctx.set_origin_caches(&origin_after, cs);
                 }
                 for (bname, bpayload) in bindings {
                     self.emit(BrowserEvent::RuntimeBindingCalled {
@@ -1642,10 +1716,12 @@ impl BrowserFleet {
                         .await
                         .ok()
                         .flatten();
-                        if let Some(Ok((allowed, _exc, delta))) = run {
+                        if let Some(Ok((allowed, _exc, mut delta))) = run {
                             let js_nav = delta.navigated_to.clone();
                             let origin_after = origin_of(&delta.url);
                             let ls_snap = delta.local_storage.clone();
+                            let idb_snap = delta.idb_data.take();
+                            let cache_snap = delta.cache_data.take();
                             let bindings = {
                                 let mut t = tab_arc.lock();
                                 t.last_touched_seq = seq;
@@ -1654,6 +1730,12 @@ impl BrowserFleet {
                             };
                             if let Some(ls) = ls_snap {
                                 ctx.set_origin_storage(&origin_after, ls);
+                            }
+                            if let Some(idb) = idb_snap {
+                                ctx.set_origin_idb(&origin_after, idb);
+                            }
+                            if let Some(cs) = cache_snap {
+                                ctx.set_origin_caches(&origin_after, cs);
                             }
                             for (bn, bp) in bindings {
                                 self.emit(BrowserEvent::RuntimeBindingCalled {
@@ -2110,6 +2192,8 @@ impl BrowserFleet {
         let prof = PersistedProfile {
             cookies: ctx.cookies.export_all(),
             local_storage: ctx.origin_storage.read().clone(),
+            indexed_db: ctx.origin_idb.read().clone(),
+            cache_storage: ctx.origin_caches.read().clone(),
             history,
         };
         ProfileStore::new(dir).save(&prof)
@@ -2661,6 +2745,8 @@ fn serialize_cdp_node(
 struct FleetJsNetHandler {
     handle: tokio::runtime::Handle,
     http: Arc<HttpClient>,
+    ws_hub: Arc<WsHub>,
+    security_policy: SecurityPolicy,
     profile: BrowserProfile,
     cookies: Arc<CookieJar>,
     extra_headers: Vec<(String, String)>,
@@ -2753,6 +2839,24 @@ impl JsNetHandler for FleetJsNetHandler {
                 Err(msg)
             }
         }
+    }
+
+    fn ws_open(&self, url: &str) -> std::result::Result<u64, String> {
+        self.ws_hub.open(url, &self.security_policy, &self.handle)
+    }
+
+    fn ws_send(&self, id: u64, data: &str, is_binary: bool) -> std::result::Result<(), String> {
+        self.ws_hub.send(id, data, is_binary)
+    }
+
+    fn ws_poll(&self, id: u64) -> serde_json::Value {
+        serde_json::to_value(self.ws_hub.poll(id)).unwrap_or_else(|_| {
+            serde_json::json!({ "ready_state": 3, "messages": [], "close_code": 1006, "close_reason": "", "error": null })
+        })
+    }
+
+    fn ws_close(&self, id: u64) {
+        self.ws_hub.close(id);
     }
 }
 

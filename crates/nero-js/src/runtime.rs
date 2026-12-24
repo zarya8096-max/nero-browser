@@ -533,6 +533,10 @@ pub(crate) fn take_bridge(host: &mut JsHostState<'_>) -> HostBridge {
         cached_styles: None,
         cached_layout: None,
         binding_events: Vec::new(),
+        idb_store: HashMap::new(),
+        idb_dirty: false,
+        cache_store: HashMap::new(),
+        cache_dirty: false,
     }
 }
 
@@ -810,5 +814,99 @@ mod tests {
         assert_eq!(v["sawResize"], true);
         // SHA-256("abc") starts with ba7816bf8f01
         assert_eq!(v["sha"], "ba7816bf8f01");
+    }
+
+    #[test]
+    fn v4_web_platform_crypto_idb_caches_structured_clone_and_observers() {
+        let mut doc = parse_html(r#"<html><body><div id="a"><span>One</span><span>Two</span></div><div id="res"></div></body></html>"#);
+        let mut url = "https://app.test/".to_string();
+        let profile = BrowserProfile::default();
+        let mut ls = HashMap::new();
+        let mut ss = HashMap::new();
+        let mut host = JsHostState::simple(&mut doc, &mut url, &profile, &mut ls, &mut ss);
+        let rep = JsRuntime::run_scripts(
+            &mut host,
+            &[],
+            &[ScriptEntry::module(
+                r#"
+                // SHA-1 + HMAC + AES-256-GCM via ring
+                const sha1Buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode('abc'));
+                const sha1Hex = Array.from(new Uint8Array(sha1Buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+                const hKey = await crypto.subtle.importKey('raw', new TextEncoder().encode('secret'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+                const sig = await crypto.subtle.sign('HMAC', hKey, new TextEncoder().encode('hello'));
+                const sigOk = await crypto.subtle.verify('HMAC', hKey, sig, new TextEncoder().encode('hello'));
+                const aKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+                const iv = crypto.getRandomValues(new Uint8Array(12));
+                const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aKey, new TextEncoder().encode('nero-core'));
+                const pt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aKey, ct));
+
+                // Deep structuredClone with circular ref + Map/Set/Date
+                const orig = { m: new Map([['k', 7]]), s: new Set([1, 2]), d: new Date(1000) };
+                orig.self = orig;
+                const cloned = structuredClone(orig);
+                const cloneOk = cloned !== orig && cloned.self === cloned && cloned.m.get('k') === 7 && cloned.s.has(2) && cloned.d.getTime() === 1000;
+
+                // IndexedDB + CacheStorage
+                const idbVal = await new Promise((resolve) => {
+                  const req = indexedDB.open('mydb', 1);
+                  req.onupgradeneeded = () => req.result.createObjectStore('kv', { keyPath: 'id' });
+                  req.onsuccess = () => {
+                    const st = req.result.transaction('kv', 'readwrite').objectStore('kv');
+                    st.put({ id: 'u1', role: 'admin' }).onsuccess = () => {
+                      st.get('u1').onsuccess = (ev) => resolve(ev.target.result && ev.target.result.role);
+                    };
+                  };
+                });
+                const c = await caches.open('v1');
+                await c.put('/api/x', new Response('cached-ok', { status: 200 }));
+                const cachedTxt = await (await c.match('/api/x')).text();
+
+                // BroadcastChannel + TreeWalker + PerformanceObserver + history popstate
+                const bc1 = new BroadcastChannel('chan');
+                const bc2 = new BroadcastChannel('chan');
+                let bcMsg = '';
+                bc2.onmessage = (e) => { bcMsg = e.data; };
+                bc1.postMessage('ping');
+
+                const tw = document.createTreeWalker(document.getElementById('a'), 1);
+                const walked = [];
+                let n; while ((n = tw.nextNode())) walked.push(n.textContent);
+
+                let sawPop = false;
+                window.addEventListener('popstate', () => { sawPop = true; });
+                history.pushState({ p: 1 }, '', '/step1');
+                history.pushState({ p: 2 }, '', '/step2#frag');
+                history.back();
+
+                let perfCount = 0;
+                const po = new PerformanceObserver((list) => { perfCount += list.getEntries().length; });
+                po.observe({ entryTypes: ['mark'] });
+                performance.mark('boot');
+                await Promise.resolve();
+                await Promise.resolve();
+
+                document.getElementById('res').textContent = JSON.stringify({
+                  sha1: sha1Hex.slice(0, 12), sigOk, pt, cloneOk, idbVal, cachedTxt,
+                  bcMsg, walked, sawPop, perfCount, canParse: URL.canParse('https://a.test/x')
+                });
+                "#,
+                "v4-test",
+            )],
+            true,
+        );
+        assert!(rep.exceptions.is_empty(), "v4 exceptions: {:?}", rep.exceptions);
+        let v: serde_json::Value =
+            serde_json::from_str(&doc.inner_text(doc.get_element_by_id("res").unwrap())).unwrap();
+        assert_eq!(v["sha1"], "a9993e364706");
+        assert_eq!(v["sigOk"], true);
+        assert_eq!(v["pt"], "nero-core");
+        assert_eq!(v["cloneOk"], true);
+        assert_eq!(v["idbVal"], "admin");
+        assert_eq!(v["cachedTxt"], "cached-ok");
+        assert_eq!(v["bcMsg"], "ping");
+        assert_eq!(v["walked"], serde_json::json!(["One", "Two"]));
+        assert_eq!(v["sawPop"], true);
+        assert!(v["perfCount"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(v["canParse"], true);
     }
 }
