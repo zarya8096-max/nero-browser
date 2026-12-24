@@ -20,8 +20,8 @@
 
 اما ربات‌ها و ایجنت‌های هوش مصنوعی نیازی به رندر ۴K روی کارت گرافیک ندارند؛ آن‌ها به **هوش، ساختار و استانداردهای کرومیوم** در مقیاس بالا نیاز دارند:
 
-- ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `58.28 MB` رم واقعی (`5.46 KB` دلتای RSS به ازای هر تب!)** با سرعت **`3,835–5,123` تب/ثانیه** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا در `151.79 MB` رم!**
-- ✅ **کنترلر سخت سقف رم (`--max-memory-mb 900`)** با رصد لحظه‌ای RSS سیستم‌عامل و سقف `LiveJS` (`--max-live-js 16`)
+- ✅ **۱۰٬۰۰۰ تب همزمان پارس‌شده در تنها `61.50 MB` رم واقعی (`5.78 KB` دلتای RSS به ازای هر تب!)** با سرعت **`6,330–6,503` تب/ثانیه** و **۲۰۰ صفحه واقعی ۱+ مگابایتی ویکی‌پدیا در `151.79 MB` رم!**
+- ✅ **بودجه نرم و تطبیقی رم (`--max-memory-mb 0` = ۲۵٪ رم سیستم بین ۱ تا ۴ گیگابایت)** به‌همراه `LiveJS <= 48`، هیپ JS تا `128 MB`، سقف `96` fetch و کَش‌های محدود `64 MB` برای HTTP و تصاویر — کم‌مصرف به‌واسطه معماری، بدون خفه‌کردن سایت‌های مدرن!
 - ✅ **سازگار با استانداردهای کرومیوم:** Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (شامل `Target.setAutoAttach` flatten، `Emulation.setEmulatedMedia`، `Runtime.addBinding`، `DOM.getContentQuads`، `CSS.getMatchedStylesForNode`، `Page.getResourceTree` و `Nero.saveProfile`) + درخت دسترسی `AXTree` + هدرهای دقیق Chrome 134
 - ✅ **ساخته‌شده برای ایجنت‌های AI:** سرور بومی **MCP** با ۲۴ ابزار (از جمله مشاهده مستقیم عکس برای مدل‌های Vision، جست‌وجوی وب و ماکروهای چندمرحله‌ای!)
 - ✅ **مقاله‌خوان فوق‌سریع + جست‌وجوی وب و تصاویر با دقت بالا** (`wikipedia` فارسی/جهانی، `hn`، `arxiv`، `wikimedia`، `nasa`، و جست‌وجوی داخلی ناوگان تب‌ها)
@@ -32,13 +32,12 @@
 
 تست‌شده روی صفحات کامل HTML5 (هر صفحه شامل CSS، JSON-LD، OpenGraph، فرم جستجو، جدول، المان‌های مخفی `display: none` و ۲۹ المان تعاملی `@ref`):
 
-| تعداد تب باز همزمان | مصرف رم واقعی (OS RSS) | دلتای RSS هر تب | تقسیم لایه‌ها (Hot / Warm / LZ4-Frozen) | درصد از سقف ۹۰۰ MB | وضعیت |
+| تعداد تب باز همزمان | مصرف رم واقعی (OS RSS) | دلتای RSS هر تب | تقسیم لایه‌ها (Hot / Warm / LZ4-Frozen) | درصد از بودجه خودکار (`1,803 MB`) | وضعیت |
 |---:|---:|---:|---|---:|:---:|
-| **2,000 تب** | **27.51 MB** | 11.47 KB | 32 / 129 / 1,839 | **3.1%** | ✅ زیر ۱ گیگ |
-| **5,000 تب** | **38.84 MB** | 6.90 KB | 32 / 129 / 4,839 | **4.3%** | ✅ زیر ۱ گیگ |
-| **10,000 تب** | **58.28 MB** | **5.46 KB** | 32 / 129 / 9,839 | **6.5%** | ✅ زیر ۱ گیگ |
+| **5,000 تب** | **41.93 MB** | 7.55 KB | 50 / 127 / 4,823 | **2.3%** | ✅ کم‌مصرف |
+| **10,000 تب** | **61.50 MB** | **5.78 KB** | 50 / 127 / 9,823 | **3.4%** | ✅ کم‌مصرف |
 
-> حجم باینری Release (`v0.3.0` روی ARM64): **`11 MB`** | سرعت ساخت و پارس تب‌ها: **`3,835` تا `5,123` تب در ثانیه** | زمان اجرای کوئری JS روی DOM: **`~15.5–15.9 ms`**.
+> حجم باینری Release (`v0.3.0` روی ARM64): **`11 MB`** | سرعت ساخت و پارس تب‌ها: **`6,330` تا `6,503` تب در ثانیه** | زمان اجرای کوئری JS روی DOM: **`~11.9–12.3 ms`**.
 >
 > **آزمون صفحات واقعی و سنگین (صفحات ۱.۰۵ مگابایتی ویکی‌پدیا با ۱۹٬۴۶۱ گره DOM):**
 > - **۵۱ صفحه ۱+ مگابایتی ویکی‌پدیا (فریز‌شده):** فقط **`34.96 MB`** رم واقعی (`293 KB` برای هر صفحه — در برابر ~۱۵ گیگابایت در کرومیوم!)
@@ -54,8 +53,8 @@
    - **Hot:** DOM + Style + Layout + AXTree آماده (حداکثر چند ده تب فعال).
    - **Warm:** فقط Arena DOM (Layout و AXTree هنگام نیاز زیر چند میلی‌ثانیه بازسازی می‌شوند).
    - **Frozen:** کل DOM با کدک Pure-Rust LZ4 فشرده شده و به **۳ تا ۱۲ کیلوبایت** می‌رسد و روی هر درخواست به‌صورت شفاف و خودکار بیدار می‌شود!
-4. **نشست زنده QuickJS-NG با ۰ بایت رم روی تب‌های Warm/Frozen (`LiveJsSession`):** تب‌های تعاملی فعال (تا سقف `--max-live-js 16`) Closureها، تایمرها، `MutationObserver` و Listenerهای `event.preventDefault()` را بین `navigate`، `click`، `type`/`select` و `eval` زنده نگه می‌دارند؛ به‌محض Eviction LRU یا `freeze()` حافظه JS کاملاً آزاد می‌شود تا هزاران تب بدون سربار باقی بمانند.
-5. **کَش‌های اشتراکی با سقف سخت:** استایل‌شیت‌های مشترک با SHA-256 یک بار پارس می‌شوند و کَش تصاویر (`BoundedImageCache`) سقف سخت **۱۶ مگابایت** روی کل ناوگان دارد.
+4. **نشست زنده QuickJS-NG با ۰ بایت رم روی تب‌های Warm/Frozen (`LiveJsSession`):** تب‌های تعاملی فعال (تا سقف `--max-live-js 48`) Closureها، تایمرها، `MutationObserver` و Listenerهای `event.preventDefault()` را بین `navigate`، `click`، `type`/`select` و `eval` زنده نگه می‌دارند؛ به‌محض Eviction LRU یا `freeze()` حافظه JS کاملاً آزاد می‌شود تا هزاران تب بدون سربار باقی بمانند.
+5. **کَش‌های اشتراکی با سقف سخت:** استایل‌شیت‌های مشترک با SHA-256 یک بار پارس می‌شوند و کَش تصاویر (`BoundedImageCache`) سقف سخت **۶۴ مگابایت** روی کل ناوگان دارد.
 
 ---
 
@@ -92,12 +91,12 @@ cargo build --release --bin nero-browser
 
 ### اجرای بنچمارک ۵٬۰۰۰ تب زیر ۱ گیگابایت رم
 ```bash
-./target/release/nero-browser bench --tabs 5000 --budget-mb 900
+./target/release/nero-browser bench --tabs 5000
 ```
 
 ### اجرای سرور کامل (Dashboard + CDP v1.3 + REST API + HTTP MCP + Prometheus)
 ```bash
-./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900 --max-live-js 16 --profile-dir ./nero-profile
+./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 0 --max-live-js 48 --profile-dir ./nero-profile
 ```
 
 ### استفاده سریع از خط فرمان (CLI)
@@ -128,7 +127,7 @@ nero-browser eval https://example.com "document.title"
   "mcpServers": {
     "nero-browser": {
       "command": "nero-browser",
-      "args": ["mcp", "--max-memory-mb", "900"]
+      "args": ["mcp", "--max-memory-mb", "0"]
     }
   }
 }
@@ -146,7 +145,7 @@ nero-browser eval https://example.com "document.title"
 | `nero-layout` | Flexbox Level 1، CSS Grid، inline flow، جداول هم‌ستون، `z-index` و رندرر PNG/SVG + PDF 1.4 |
 | `nero-ax` | درخت دسترسی کرومیوم AXTree، AccName 1.2، مقاله‌خوان Readability و تشخیص‌گر Gate |
 | `nero-js` | نشست‌های زنده QuickJS-NG ES2023+، ES Modules، WebCrypto، Observerها و سندباکس |
-| `nero-net` | کلاینت async TLS 1.3 + HTTP/2، کش RFC 9111 (`ETag`/`304`)، کوکی RFC 6265bis، `ProfileStore` و کَش ۱۶MB تصاویر |
+| `nero-net` | کلاینت async TLS 1.3 + HTTP/2، کش RFC 9111 (`ETag`/`304`)، کوکی RFC 6265bis، `ProfileStore` و کَش ۶۴MB تصاویر |
 | `nero-fleet` | مدیریت هزاران تب سه‌لایه (Hot/Warm/Frozen)، `localStorage` مشترک روی Origin، LRU `LiveJsSession` و پل Chromium |
 | `nero-cdp` | سرور Chrome DevTools Protocol v1.3 در **۱۷ دامنه** (سازگار با Playwright/Puppeteer) |
 | `nero-mcp` | سرور بومی Model Context Protocol با ۲۴ ابزار و پشتیبانی Vision |

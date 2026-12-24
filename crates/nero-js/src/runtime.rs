@@ -33,11 +33,11 @@ pub struct JsOptions {
 impl Default for JsOptions {
     fn default() -> Self {
         Self {
-            memory_limit_bytes: 64 * 1024 * 1024,
-            max_stack_bytes: 512 * 1024,
-            timeout_ms: 5_000,
-            max_fetches: 24,
-            max_timer_steps: 32,
+            memory_limit_bytes: 128 * 1024 * 1024,
+            max_stack_bytes: 1024 * 1024,
+            timeout_ms: 10_000,
+            max_fetches: 96,
+            max_timer_steps: 64,
             await_promise: true,
             dialog_accept: true,
             dialog_prompt_reply: None,

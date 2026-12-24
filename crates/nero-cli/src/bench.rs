@@ -78,14 +78,10 @@ pub fn synthetic_realistic_page(seed: usize, cards: usize) -> String {
 
 pub fn run_benchmark(tabs: usize, budget_mb: usize, cards_per_page: usize, hot_sample: usize) {
     let baseline = SystemMemory::sample();
+    let budget = MemoryBudget::with_max_mb(budget_mb);
+    let effective_budget_mb = budget.max_bytes / (1024 * 1024);
     let cfg = FleetConfig {
-        budget: MemoryBudget {
-            max_bytes: budget_mb * 1024 * 1024,
-            soft_ratio: 0.55,
-            hard_ratio: 0.75,
-            max_hot_tabs: 32,
-            max_warm_tabs: 128,
-        },
+        budget,
         run_inline_scripts: false,
         ..FleetConfig::default()
     };
@@ -96,7 +92,7 @@ pub fn run_benchmark(tabs: usize, budget_mb: usize, cards_per_page: usize, hot_s
     println!("  NERO BROWSER — MULTI-THOUSAND-TAB MEMORY & SPEED BENCHMARK");
     println!("==============================================================");
     println!("Target Tabs        : {tabs}");
-    println!("RAM Budget Ceiling : {budget_mb} MB");
+    println!("RAM Budget Ceiling : {effective_budget_mb} MB{}", if budget_mb == 0 { " (auto-adaptive)" } else { "" });
     println!("Raw HTML / Tab     : {:.2} KB ({} product cards/page)", sample_html.len() as f64 / 1024.0, cards_per_page);
     println!("Baseline OS RSS    : {:.2} MB", baseline.rss_bytes as f64 / 1_048_576.0);
     println!("--------------------------------------------------------------");
@@ -150,8 +146,8 @@ pub fn run_benchmark(tabs: usize, budget_mb: usize, cards_per_page: usize, hot_s
     println!("Live OS Process RSS: {:.2} MB (Delta: +{:.2} MB, {:.2} KB/tab RSS)", report.process_rss_mb, delta_rss as f64 / 1_048_576.0, delta_rss as f64 / tabs.max(1) as f64 / 1024.0);
     println!("String Interner    : {} unique symbols, {:.2} MB duplicate allocations avoided", report.interner.unique_strings, report.interner.estimated_bytes_saved as f64 / 1_048_576.0);
     println!("Shared CSS Cache   : {} deduplicated stylesheets", report.shared_css_entries);
-    println!("Budget Status      : {:.1}% of {} MB ({:?})", report.utilization_pct, budget_mb, report.pressure);
-    let passed = report.process_rss_bytes < budget_mb * 1024 * 1024;
-    println!("UNDER BUDGET CHECK : {}", if passed { "PASS (< 1 GB!)" } else { "EXCEEDED" });
+    println!("Budget Status      : {:.1}% of {} MB ({:?})", report.utilization_pct, effective_budget_mb, report.pressure);
+    let passed = report.process_rss_bytes < effective_budget_mb * 1024 * 1024;
+    println!("UNDER BUDGET CHECK : {}", if passed { "PASS" } else { "EXCEEDED" });
     println!("==============================================================");
 }

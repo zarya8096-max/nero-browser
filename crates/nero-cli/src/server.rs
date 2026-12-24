@@ -864,7 +864,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <div class="label">Process RSS / Budget</div>
       <div class="val" id="rss">-- MB</div>
       <div class="bar"><div class="bar-fill" id="rssBar" style="width:0%"></div></div>
-      <div class="sub" id="budgetSub">Budget: 900 MB (&lt; 1 GB ceiling)</div>
+      <div class="sub" id="budgetSub">Budget: Auto (adaptive soft ceiling)</div>
     </div>
     <div class="card">
       <div class="label">Open Tabs</div>

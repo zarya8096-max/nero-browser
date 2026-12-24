@@ -19,17 +19,17 @@ Standard headless Chromium is built to composite 60fps pixels onto a monitor —
 
 AI agents and bots don't need 4K video compositors — they need **Chromium's intelligence & protocol compatibility** at massive concurrency:
 
-- **10,000 parsed HTML5 tabs in `58.28 MB` total OS RSS** (**`5.46 KB/tab`**, `3.92 KB/tab` accounted DOM!) — and **200 real 1+ MB Wikipedia pages (~210 MB raw HTML, ~3.9M DOM nodes) in `151.79 MB` OS RSS**!
-- **Hard RAM Budget Controller (`--max-memory-mb 900`)** monitoring real OS RSS (`/proc/self/statm`) with automatic **3-Tier LRU Lifecycle (`Hot -> Warm -> LZ4 Frozen`)**
+- **10,000 parsed HTML5 tabs in `61.50 MB` total OS RSS** (**`5.78 KB/tab`**, `4.11 KB/tab` accounted DOM, **`6,330 tabs/sec`**!) — and **200 real 1+ MB Wikipedia pages (~210 MB raw HTML, ~3.9M DOM nodes) in `151.79 MB` OS RSS**!
+- **Adaptive Soft RAM Budget (`--max-memory-mb 0`, default: 25% of host RAM clamped 1–4 GiB)** monitoring real OS RSS (`/proc/self/statm`) with automatic **3-Tier LRU Lifecycle (`Hot -> Warm -> LZ4 Frozen`)** — low memory by architecture, never starving real sites
 - **Flat Arena DOM + Global String Interner**: entire HTML5 tree lives in 3 contiguous buffers (`nodes`, `attrs`, `text_slab`) with globally interned 4-byte `Sym` tag/attribute symbols
 - **Blink-Aligned CSS3/4 Cascade & Layout Engine (`nero-style`, `nero-layout`)**: Flexbox Level 1 (`row`/`column`, `wrap`, `order`, `flex-grow`/`shrink`/`basis`, `justify-content`, `align-items`/`self`, `row-gap`/`column-gap`), CSS Grid tracks (`px`/`%`/`fr`/`auto`/`repeat`/`span`), inline line-box flow & wrapping, vertical margin collapsing, `margin: 0 auto` centering, column-aligned `<table>` (`colspan`), `z-index` paint/hit-test order, `transform: translate`, recursive `calc()`/`min()`/`max()`/`clamp()`, `@media prefers-color-scheme`/height/orientation, quote-safe declarations (`--*`, `data:`), plus rounded/shadowed PNG/SVG screenshots & Courier/paginated PDF 1.4
 - **Chromium Accessibility Tree (AXTree) + AccName 1.2 + Deterministic `@e1` Agent Refs**: token-efficient snapshots (90%+ fewer LLM tokens than raw HTML) + structured Markdown, OpenGraph, Twitter Cards, JSON-LD, forms & tables extractors
-- **Live Persistent QuickJS-NG ES2023+ Engine (`nero-js`)**: real standards-compliant **QuickJS-NG** with bounded **`LiveJsSession`** actors (`--max-live-js 16`) keeping closures, `window` state, timers, `MutationObserver`, and `event.preventDefault()` listeners alive across `navigate` -> `click` -> `type`/`select` -> `eval` (dropped cleanly on LRU eviction or `freeze()` so Warm/Frozen tabs retain **0 bytes JS heap**). Includes real **ES Modules** (`<script type="module">`, `import`/`export`, `with { type: "json" }`, `data:` modules), **WebCrypto `crypto.subtle.digest`** (SHA-256/384/512), `FormData(form)`, `ResizeObserver`, `IntersectionObserver`, `customElements`, `attachShadow`, `MessageEvent`/`postMessage`, **`fetch()`**, **`XMLHttpRequest`**, `matchMedia` dark/print emulation, and uncatchable memory + timeout sandboxing
+- **Live Persistent QuickJS-NG ES2023+ Engine (`nero-js`)**: real standards-compliant **QuickJS-NG** with bounded **`LiveJsSession`** actors (`--max-live-js 48`, `128 MB` heap cap, `96` fetch budget, `10s` timeout) keeping closures, `window` state, timers, `MutationObserver`, and `event.preventDefault()` listeners alive across `navigate` -> `click` -> `type`/`select` -> `eval` (dropped cleanly on LRU eviction or `freeze()` so Warm/Frozen tabs retain **0 bytes JS heap**). Includes real **ES Modules** (`<script type="module">`, `import`/`export`, `with { type: "json" }`, `data:` modules), **WebCrypto `crypto.subtle.digest`** (SHA-256/384/512), `FormData(form)`, `ResizeObserver`, `IntersectionObserver`, `customElements`, `attachShadow`, `MessageEvent`/`postMessage`, **`fetch()`**, **`XMLHttpRequest`**, `matchMedia` dark/print emulation, and uncatchable memory + timeout sandboxing
 - **Chromium 134 Network Stack & Profile Persistence (`nero-net`)**: async **`tokio-rustls` TLS 1.3** + **ALPN HTTP/2 (`h2`) multiplexing** + **HTTP/1.1 keep-alive pooling**, pure-Rust **`gzip`, `deflate`, `brotli` (`br`), and `zstd`** decompression with 64 MB bomb caps, **RFC 9111 HTTP caching** (`Cache-Control: no-store|no-cache|max-age`, `ETag`/`If-None-Match`, `Last-Modified`/`If-Modified-Since`, `304 Not Modified`), computed `Sec-Fetch-Site`, **RFC 6265bis `__Secure-`/`__Host-` cookies**, `multipart/form-data` form encoding, origin-scoped `localStorage` shared across same-origin tabs, **atomic `--profile-dir` persistence** (`POST /v1/profile/save`), **SSRF / DNS-rebinding pinning**, **HTTP `CONNECT` & SOCKS5 proxy support**, glob/resource-type rules, and open multi-provider web search
 - **Full Page Subresource Loader (`nero-fleet`)**: loads external `<link rel="stylesheet">`, CSS `@import`, `@layer`/`@supports`, ordered `<script src="...">` (`defer`), discovers child `<iframe>`s, fires `DOMContentLoaded`/`load`, runs `Page.addScriptToEvaluateOnNewDocument` init scripts, stores per-request response bodies in a bounded per-tab LRU, and streams real-time browser events over a broadcast bus
 - **Streaming Chrome DevTools Protocol (CDP v1.3)**: non-blocking concurrent WebSocket across **17 domains** including real **`Network.requestWillBeSent`/`responseReceived`/`loadingFinished`/`loadingFailed`/`getResponseBody(requestId)`**, **`Fetch.enable`/`requestPaused`/`continueRequest`/`failRequest`/`fulfillRequest`**, **`Page.printToPDF`** (pure-Rust PDF 1.4), **`Page.addScriptToEvaluateOnNewDocument`**, `Runtime.evaluate(awaitPromise: true)`, full-page PNG screenshots, optional **`--auth-token`**, and safe localhost-only default CORS (`--cors-allow-all` to opt out)
 - **Ultra-Fast Readability Article Reader (`nero-ax::reader`)**: strips nav/ads/sidebars/edit-chrome directly from the flat Arena DOM in microseconds (extracting clean multi-section Markdown, reading time, LLM token count, quotes, code blocks, author & inline images) + parallel multi-URL batch reader (`POST /v1/articles/read`) with zero retained DOM bloat
-- **Zero-Decode Multimodal Image Viewer & Search (`nero-net::images`)**: discovers all `<img>`, `<picture>`, `srcset`, `<figure>`, and `og:image` entries with **0 pixel RAM** and ranks real content images ahead of UI icons/wordmarks, parses PNG/JPEG/GIF/WebP/BMP/SVG dimensions straight from raw headers, searches images via Wikimedia Commons (strict `image/*` MIME & relevance ranking), NASA Open Images (`provider=nasa`), Openverse, or across all open/frozen fleet tabs (`provider=fleet`), serves native MCP `{ "type": "image" }` multimodal blocks for Vision LLMs, and enforces a strict **16 MiB bounded global LRU image cache**
+- **Zero-Decode Multimodal Image Viewer & Search (`nero-net::images`)**: discovers all `<img>`, `<picture>`, `srcset`, `<figure>`, and `og:image` entries with **0 pixel RAM** and ranks real content images ahead of UI icons/wordmarks, parses PNG/JPEG/GIF/WebP/BMP/SVG dimensions straight from raw headers, searches images via Wikimedia Commons (strict `image/*` MIME & relevance ranking), NASA Open Images (`provider=nasa`), Openverse, or across all open/frozen fleet tabs (`provider=fleet`), serves native MCP `{ "type": "image" }` multimodal blocks for Vision LLMs, and enforces a strict **64 MiB bounded global LRU image cache**
 - **Passive Access-Gate Detection & Human Handoff (`nero-ax::gate`)**: detects CAPTCHA/human-verification gates (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) and halts cleanly with `human_handoff_required: true` instead of attempting automated bypass
 - **Native Model Context Protocol (MCP)**: **24 agent tools** (including multimodal vision, `browser_search`, `browser_batch_act`, `browser_history`, `browser_network_rules`) over both `stdio` (`nero-browser mcp`) and HTTP (`POST /mcp`)
 - **Optional Tier-4 Hybrid Chromium Escalation Bridge (`--chromium-bridge`)**: run 99.5% of tabs at ~10 KB each in Nero, and seamlessly escalate rare WebGL/heavy-SPA tabs to a pooled real Chromium worker with cookie & DOM sync!
@@ -40,13 +40,12 @@ AI agents and bots don't need 4K video compositors — they need **Chromium's in
 
 Measured with `nero-browser bench` (5.93 KB realistic HTML5 page per tab with CSS, JSON-LD, OpenGraph, forms, tables, and 29 interactive `@ref` controls):
 
-| Open Tabs | Live OS RSS | Delta RSS / Tab | Accounted DOM | Tier Split (Hot / Warm / Frozen) | Interner Saved | Budget (`900 MB`) |
+| Open Tabs | Live OS RSS | Delta RSS / Tab | Accounted DOM | Tier Split (Hot / Warm / Frozen) | Interner Saved | Auto Budget (`1,803 MB`) |
 |---:|---:|---:|---:|---|---:|---:|
-| **2,000** | **27.51 MB** | 11.47 KB | 12.41 MB | 32 / 129 / 1,839 | 18.98 MB | **3.1% — PASS** |
-| **5,000** | **38.84 MB** | 6.90 KB | 22.12 MB | 32 / 129 / 4,839 | 45.82 MB | **4.3% — PASS** |
-| **10,000** | **58.28 MB** | **5.46 KB** | **38.30 MB** | 32 / 129 / 9,839 | 90.56 MB | **6.5% — PASS** |
+| **5,000** | **41.93 MB** | 7.55 KB | 23.91 MB | 50 / 127 / 4,823 | 45.82 MB | **2.3% — PASS** |
+| **10,000** | **61.50 MB** | **5.78 KB** | **40.10 MB** | 50 / 127 / 9,823 | 90.56 MB | **3.4% — PASS** |
 
-Release binary (`nero-browser v0.3.0`, ARM64 Android): **`11 MB`**, spawn/parse throughput **`3,835–5,123 tabs/sec`**, JS DOM query eval **`~15.5–15.9 ms`**.
+Release binary (`nero-browser v0.3.0`, ARM64 Android): **`11 MB`**, spawn/parse throughput **`6,330–6,503 tabs/sec`**, JS DOM query eval **`~11.9–12.3 ms`** (`64 MiB` HTTP + `64 MiB` image bounded caches).
 
 Real-world heavy pages audit (**1.05 MB live English & Persian Wikipedia articles**, ~19,461 DOM nodes per page):
 - **51 heavy 1+ MB Wikipedia tabs (frozen):** **`34.96 MB` live OS RSS** (`293 KB/tab`, vs ~15 GB in Chromium)
@@ -99,13 +98,13 @@ cargo build --release --bin nero-browser
 ### 2. Run the Multi-Thousand-Tab Benchmark
 
 ```bash
-./target/release/nero-browser bench --tabs 5000 --budget-mb 900
+./target/release/nero-browser bench --tabs 5000
 ```
 
 ### 3. Start the Browser Server (CDP + REST + HTTP MCP + Live Dashboard)
 
 ```bash
-./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 900 --max-live-js 16 --profile-dir ./nero-profile
+./target/release/nero-browser serve --host 127.0.0.1 --port 9222 --max-memory-mb 0 --max-live-js 48 --profile-dir ./nero-profile
 ```
 
 - **Live Telemetry Dashboard**: `http://127.0.0.1:9222/`
@@ -123,7 +122,7 @@ Add to Claude Desktop, Cursor, Antigravity, or any MCP client ([examples/mcp_con
   "mcpServers": {
     "nero-browser": {
       "command": "nero-browser",
-      "args": ["mcp", "--max-memory-mb", "900"]
+      "args": ["mcp", "--max-memory-mb", "0"]
     }
   }
 }
@@ -160,7 +159,7 @@ nero-browser eval https://example.com "JSON.stringify({ title: document.title, l
 Run a single pooled headless Chrome on port `9223` and attach it as Tier-4 escalation for WebGL/Canvas/SPA outliers:
 
 ```bash
-nero-browser serve --port 9222 --max-memory-mb 900 \
+nero-browser serve --port 9222 --max-memory-mb 0 \
   --chromium-bridge ws://127.0.0.1:9223/devtools/browser/<id>
 ```
 
@@ -183,7 +182,7 @@ nero-browser serve --port 9222 --max-memory-mb 900 \
 | `POST /v1/articles/read` | Parallel zero-bloat batch article reader across multiple URLs |
 | `GET /v1/search?q=...` | Search open web (`wikipedia`, `hn`, `arxiv`) or across all fleet tabs (`fleet`) |
 | `GET /v1/tabs/:id/images?q=...` | Discover & filter page images without allocating pixel memory |
-| `GET /v1/tabs/:id/images/:idx` | View image metadata + base64 (or `?raw=1` binary) via 16 MiB LRU cache |
+| `GET /v1/tabs/:id/images/:idx` | View image metadata + base64 (or `?raw=1` binary) via 64 MiB LRU cache |
 | `GET /v1/images/search?q=...` | Search images via `wikimedia`, `nasa`, `openverse`, or `fleet` (all open tabs) |
 | `GET\|POST\|DELETE /v1/network/rules` | Manage fleet-wide HTTP block/mock interception rules |
 | `GET /v1/tabs/:id/gate` | Passive CAPTCHA / human-verification gate check for clean human handoff |

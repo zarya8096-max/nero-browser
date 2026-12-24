@@ -69,7 +69,7 @@ struct ImageCacheInner {
 
 impl Default for BoundedImageCache {
     fn default() -> Self {
-        Self::new(16 * 1024 * 1024, 4 * 1024 * 1024)
+        Self::new(64 * 1024 * 1024, 8 * 1024 * 1024)
     }
 }
 

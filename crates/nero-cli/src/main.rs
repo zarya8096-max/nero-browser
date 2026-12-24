@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "nero-browser",
     version,
-    about = "Ultra-lightweight Rust browser engine for AI agents & bots — thousands of tabs under 1 GB RAM with Chromium fidelity."
+    about = "Ultra-lightweight Rust browser engine for AI agents & bots — adaptive low-RAM multi-thousand-tab scaling with Chromium fidelity."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,9 +27,10 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 9222)]
         port: u16,
-        #[arg(long, default_value_t = 900)]
+        /// Soft RAM budget ceiling in MB (0 = auto: 25% of host RAM, clamped 1024–4096 MB)
+        #[arg(long, default_value_t = 0)]
         max_memory_mb: usize,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 96)]
         max_hot_tabs: usize,
         #[arg(long, default_value_t = 512)]
         max_warm_tabs: usize,
@@ -43,11 +44,11 @@ enum Commands {
         proxy: Option<String>,
         #[arg(long, default_value_t = false)]
         no_external_resources: bool,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 128)]
         js_memory_mb: usize,
-        #[arg(long, default_value_t = 5000)]
+        #[arg(long, default_value_t = 10000)]
         js_timeout_ms: u64,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 48)]
         max_live_js: usize,
         #[arg(long)]
         profile_dir: Option<std::path::PathBuf>,
@@ -58,7 +59,8 @@ enum Commands {
     },
     /// Run native Model Context Protocol (MCP) server over stdio for AI coding agents
     Mcp {
-        #[arg(long, default_value_t = 900)]
+        /// Soft RAM budget ceiling in MB (0 = auto: 25% of host RAM, clamped 1024–4096 MB)
+        #[arg(long, default_value_t = 0)]
         max_memory_mb: usize,
         #[arg(long)]
         chromium_bridge: Option<String>,
@@ -67,7 +69,8 @@ enum Commands {
     Bench {
         #[arg(long, default_value_t = 5000)]
         tabs: usize,
-        #[arg(long, default_value_t = 900)]
+        /// Soft RAM budget ceiling in MB (0 = auto-adaptive)
+        #[arg(long, default_value_t = 0)]
         budget_mb: usize,
         #[arg(long, default_value_t = 12)]
         cards_per_page: usize,
@@ -191,7 +194,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("  HTTP MCP  : http://{addr}/mcp");
             tracing::info!("  Engine    : Live QuickJS-NG ES2023+ & ESM | Flex/Grid/Table | HTTP/2 + ETag/304");
             tracing::info!("  Security  : block_private_ips={block_private_ips} | auth={}", auth_token.is_some());
-            tracing::info!("  RAM Limit : {max_memory_mb} MB (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, LiveJS<={max_live_js})");
+            let effective_budget_mb = budget.max_bytes / (1024 * 1024);
+            tracing::info!("  RAM Limit : {effective_budget_mb} MB{} (Hot<={max_hot_tabs}, Warm<={max_warm_tabs}, LiveJS<={max_live_js})", if max_memory_mb == 0 { " (auto-adaptive)" } else { "" });
             if let Some(ref pd) = profile_dir {
                 tracing::info!("  Profile   : {}", pd.display());
             }

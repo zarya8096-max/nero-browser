@@ -329,13 +329,13 @@ struct ResourceCacheInner {
 
 impl Default for SharedResourceCache {
     fn default() -> Self {
-        Self::new(1024)
+        Self::new(2048)
     }
 }
 
 impl SharedResourceCache {
     pub fn new(max_entries: usize) -> Self {
-        Self::with_limits(max_entries, 16 * 1024 * 1024)
+        Self::with_limits(max_entries, 64 * 1024 * 1024)
     }
 
     pub fn with_limits(max_entries: usize, max_total_bytes: usize) -> Self {

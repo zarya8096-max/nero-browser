@@ -12,11 +12,11 @@ pub enum MemoryPressure {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MemoryBudget {
-    /// Maximum allowed RAM budget in bytes (default: 900 MiB — strictly under 1 GB).
+    /// Soft RAM budget ceiling in bytes (default: adaptive 25% of host RAM, clamped 1–4 GiB).
     pub max_bytes: usize,
-    /// Fraction of budget at which Hot tabs are demoted to Warm (default: 0.55).
+    /// Fraction of budget at which Hot tabs are demoted to Warm (default: 0.60).
     pub soft_ratio: f64,
-    /// Fraction of budget at which Warm tabs are LZ4-frozen (default: 0.75).
+    /// Fraction of budget at which Warm tabs are LZ4-frozen (default: 0.80).
     pub hard_ratio: f64,
     /// Maximum number of simultaneously Hot (unpacked + layout/AX cached) tabs.
     pub max_hot_tabs: usize,
@@ -24,24 +24,50 @@ pub struct MemoryBudget {
     pub max_warm_tabs: usize,
 }
 
+fn read_host_total_ram_mb() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb / 1024);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Default for MemoryBudget {
     fn default() -> Self {
-        Self {
-            max_bytes: 900 * 1024 * 1024, // 900 MiB (< 1 GB hard ceiling)
-            soft_ratio: 0.55,
-            hard_ratio: 0.75,
-            max_hot_tabs: 64,
-            max_warm_tabs: 512,
-        }
+        Self::adaptive()
     }
 }
 
 impl MemoryBudget {
+    /// Adaptive soft budget: 25% of host RAM on Linux/Android, clamped to [1024, 4096] MiB.
+    /// Idle tabs still LZ4-freeze and release JS heaps automatically, keeping usage minimal.
+    pub fn adaptive() -> Self {
+        let total_mb = read_host_total_ram_mb().unwrap_or(8192);
+        let max_mb = (total_mb / 4).clamp(1024, 4096);
+        Self {
+            max_bytes: max_mb * 1024 * 1024,
+            soft_ratio: 0.60,
+            hard_ratio: 0.80,
+            max_hot_tabs: 96,
+            max_warm_tabs: 512,
+        }
+    }
+
     pub fn with_max_mb(mb: usize) -> Self {
+        if mb == 0 {
+            return Self::adaptive();
+        }
         let max_bytes = mb.max(32) * 1024 * 1024;
         Self {
             max_bytes,
-            ..Self::default()
+            ..Self::adaptive()
         }
     }
 
